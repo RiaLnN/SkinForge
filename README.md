@@ -1,6 +1,10 @@
 <div align="center">
 
-# SkinForge
+<p align="center">
+  <a href="https://github.com/RiaLnN/SkinForge/releases/latest">
+    <img alt="SkinForge" src="docs/logo-text.png" height="84">
+  </a>
+</p>
 
 **Mix elements from your osu!lazer and osu!stable skins, preview the result live, and export a ready-to-use `.osk`.**
 

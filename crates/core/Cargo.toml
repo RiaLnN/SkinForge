@@ -1,6 +1,6 @@
 [package]
 name = "skinforge-core"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Core library and CLI for SkinForge (osu!lazer & osu!stable skin mixer)"
 license = "MIT"

@@ -10,11 +10,19 @@ pub mod views;
 pub mod worker;
 
 fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1240.0, 760.0])
+        .with_min_inner_size([1024.0, 620.0])
+        .with_title("SkinForge — osu!lazer & osu!stable Skin Mixer");
+
+    if let Ok(icon) =
+        eframe::icon_data::from_png_bytes(include_bytes!("../../../docs/logo-256.png"))
+    {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1240.0, 760.0])
-            .with_min_inner_size([1024.0, 620.0])
-            .with_title("SkinForge — osu!lazer & osu!stable Skin Mixer"),
+        viewport,
         ..Default::default()
     };
 
