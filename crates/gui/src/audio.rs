@@ -1,14 +1,26 @@
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink};
 use skinforge_core::categorize::ComponentSlot;
 use std::io::Cursor;
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+
+type ActiveSink = Arc<Mutex<Option<(Sink, Option<ComponentSlot>)>>>;
+
+struct PlaySlotRequest {
+    generation: u64,
+    slot: ComponentSlot,
+    file_path: Option<PathBuf>,
+}
 
 pub struct AudioPlayer {
     _stream: Option<OutputStream>,
     stream_handle: Option<OutputStreamHandle>,
-    active_sink: Mutex<Option<(Sink, Option<ComponentSlot>)>>,
-    volume: Mutex<f32>,
+    active_sink: ActiveSink,
+    volume: Arc<Mutex<f32>>,
+    play_gen: Arc<AtomicU64>,
+    req_tx: Option<Sender<PlaySlotRequest>>,
 }
 
 impl Default for AudioPlayer {
@@ -19,20 +31,79 @@ impl Default for AudioPlayer {
 
 impl AudioPlayer {
     pub fn new() -> Self {
+        let active_sink: ActiveSink = Arc::new(Mutex::new(None));
+        let volume = Arc::new(Mutex::new(0.7));
+        let play_gen = Arc::new(AtomicU64::new(0));
+
         match OutputStream::try_default() {
-            Ok((stream, handle)) => Self {
-                _stream: Some(stream),
-                stream_handle: Some(handle),
-                active_sink: Mutex::new(None),
-                volume: Mutex::new(0.7),
-            },
+            Ok((stream, handle)) => {
+                let (req_tx, req_rx) = mpsc::channel::<PlaySlotRequest>();
+                let worker_handle = handle.clone();
+                let worker_sink = Arc::clone(&active_sink);
+                let worker_vol = Arc::clone(&volume);
+                let worker_gen = Arc::clone(&play_gen);
+
+                let _ = std::thread::Builder::new()
+                    .name("skinforge-audio".to_string())
+                    .spawn(move || {
+                        while let Ok(req) = req_rx.recv() {
+                            if worker_gen.load(Ordering::SeqCst) != req.generation {
+                                continue;
+                            }
+                            let decoded_source = req
+                                .file_path
+                                .as_deref()
+                                .and_then(|p| std::fs::read(p).ok())
+                                .and_then(|bytes| Decoder::new(Cursor::new(bytes)).ok())
+                                .or_else(|| {
+                                    let fallback = synthesize_default_wav(req.slot);
+                                    Decoder::new(Cursor::new(fallback)).ok()
+                                });
+
+                            let Some(source) = decoded_source else {
+                                continue;
+                            };
+                            if worker_gen.load(Ordering::SeqCst) != req.generation {
+                                continue;
+                            }
+                            let Ok(sink) = Sink::try_new(&worker_handle) else {
+                                continue;
+                            };
+                            let vol = *worker_vol.lock().unwrap();
+                            sink.set_volume(vol);
+                            sink.append(source);
+
+                            if let Ok(mut guard) = worker_sink.lock() {
+                                if worker_gen.load(Ordering::SeqCst) != req.generation {
+                                    sink.stop();
+                                    continue;
+                                }
+                                if let Some((old_sink, _)) = guard.take() {
+                                    old_sink.stop();
+                                }
+                                *guard = Some((sink, Some(req.slot)));
+                            }
+                        }
+                    });
+
+                Self {
+                    _stream: Some(stream),
+                    stream_handle: Some(handle),
+                    active_sink,
+                    volume,
+                    play_gen,
+                    req_tx: Some(req_tx),
+                }
+            }
             Err(err) => {
                 eprintln!("Failed to initialize audio output stream: {err}");
                 Self {
                     _stream: None,
                     stream_handle: None,
-                    active_sink: Mutex::new(None),
-                    volume: Mutex::new(0.7),
+                    active_sink,
+                    volume,
+                    play_gen,
+                    req_tx: None,
                 }
             }
         }
@@ -53,6 +124,7 @@ impl AudioPlayer {
     }
 
     pub fn stop(&self) {
+        self.play_gen.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.active_sink.lock() {
             if let Some((sink, _)) = guard.take() {
                 sink.stop();
@@ -85,7 +157,7 @@ impl AudioPlayer {
     }
 
     /// Toggles playback for a slot: if `slot` is currently playing, stops it;
-    /// otherwise stops any previous sound and plays the slot's file (or built-in default fallback).
+    /// otherwise stops any previous sound and queues async playback of the slot's file.
     pub fn toggle_slot(&self, slot: ComponentSlot, file_path: Option<&Path>) {
         if self.is_playing_slot(slot) {
             self.stop();
@@ -94,55 +166,43 @@ impl AudioPlayer {
         self.play_slot(slot, file_path);
     }
 
-    /// Plays the slot's file if available and valid, or falls back to the built-in default osu! sound.
+    /// Queues asynchronous loading and playback of the slot's audio file (or built-in default).
+    /// Never blocks the UI thread on disk I/O or MP3/OGG decoding.
     pub fn play_slot(&self, slot: ComponentSlot, file_path: Option<&Path>) {
-        if let Some(path) = file_path {
-            if let Ok(bytes) = std::fs::read(path) {
-                if self.play_bytes_with_slot(bytes, Some(slot)) {
-                    return;
-                }
-            }
-        }
-        let fallback_bytes = synthesize_default_wav(slot);
-        let _ = self.play_bytes_with_slot(fallback_bytes, Some(slot));
-    }
-
-    pub fn play_from_file(&self, path: &Path) {
-        if let Ok(bytes) = std::fs::read(path) {
-            self.play_bytes(bytes);
-        }
-    }
-
-    pub fn play_bytes(&self, bytes: Vec<u8>) {
-        let _ = self.play_bytes_with_slot(bytes, None);
-    }
-
-    fn play_bytes_with_slot(&self, bytes: Vec<u8>, slot: Option<ComponentSlot>) -> bool {
-        let Some(handle) = &self.stream_handle else {
-            return false;
-        };
-
-        let cursor = Cursor::new(bytes);
-        let Ok(source) = Decoder::new(cursor) else {
-            return false;
-        };
-
-        let Ok(sink) = Sink::try_new(handle) else {
-            return false;
-        };
-
-        let vol = self.volume();
-        sink.set_volume(vol);
-        sink.append(source);
-
+        let gen = self.play_gen.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut guard) = self.active_sink.lock() {
             if let Some((old_sink, _)) = guard.take() {
                 old_sink.stop();
             }
-            *guard = Some((sink, slot));
         }
+        if let Some(tx) = &self.req_tx {
+            let _ = tx.send(PlaySlotRequest {
+                generation: gen,
+                slot,
+                file_path: file_path.map(Path::to_path_buf),
+            });
+        }
+    }
 
-        true
+    pub fn play_bytes(&self, bytes: Vec<u8>) {
+        let Some(handle) = &self.stream_handle else {
+            return;
+        };
+        let Ok(source) = Decoder::new(Cursor::new(bytes)) else {
+            return;
+        };
+        let Ok(sink) = Sink::try_new(handle) else {
+            return;
+        };
+        sink.set_volume(self.volume());
+        sink.append(source);
+        self.play_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.active_sink.lock() {
+            if let Some((old_sink, _)) = guard.take() {
+                old_sink.stop();
+            }
+            *guard = Some((sink, None));
+        }
     }
 }
 
@@ -240,8 +300,10 @@ mod tests {
         let player = AudioPlayer {
             _stream: None,
             stream_handle: None,
-            active_sink: Mutex::new(None),
-            volume: Mutex::new(0.7),
+            active_sink: Arc::new(Mutex::new(None)),
+            volume: Arc::new(Mutex::new(0.7)),
+            play_gen: Arc::new(AtomicU64::new(0)),
+            req_tx: None,
         };
         assert!((player.volume() - 0.7).abs() < f32::EPSILON);
         player.set_volume(1.5);

@@ -221,23 +221,26 @@ pub fn export_osk(
             match &assignment.source {
                 SlotSource::Base => {}
                 SlotSource::None => {
-                    file_map.remove("skin.json");
+                    file_map.retain(|_, (filename, _)| {
+                        !ComponentSlot::HudLayout.matches_filename(filename)
+                    });
                 }
                 SlotSource::Donor(donor_id) => {
                     if let Some(donor_skin) = installed_skins.iter().find(|s| &s.id == donor_id) {
-                        if let Some(donor_hud) = donor_skin
+                        let donor_huds: Vec<_> = donor_skin
                             .files
                             .iter()
-                            .find(|f| f.filename.eq_ignore_ascii_case("skin.json"))
-                        {
+                            .filter(|f| ComponentSlot::HudLayout.matches_filename(&f.filename))
+                            .collect();
+                        file_map.retain(|_, (filename, _)| {
+                            !ComponentSlot::HudLayout.matches_filename(filename)
+                        });
+                        for hud_file in donor_huds {
                             if let Some(disk_path) =
-                                donor_skin.resolve_file_path(files_dir, donor_hud)
+                                donor_skin.resolve_file_path(files_dir, hud_file)
                             {
-                                file_map.remove("skin.json");
-                                insert_file(&mut file_map, "skin.json".to_string(), disk_path);
+                                insert_file(&mut file_map, hud_file.filename.clone(), disk_path);
                             }
-                        } else {
-                            file_map.remove("skin.json");
                         }
                     }
                 }
@@ -249,8 +252,16 @@ pub fn export_osk(
                             path.display()
                         )));
                     }
-                    file_map.remove("skin.json");
-                    insert_file(&mut file_map, "skin.json".to_string(), path.clone());
+                    file_map.retain(|_, (filename, _)| {
+                        !ComponentSlot::HudLayout.matches_filename(filename)
+                    });
+                    let target_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|n| ComponentSlot::HudLayout.matches_filename(n))
+                        .unwrap_or("MainHUDComponents.json")
+                        .to_string();
+                    insert_file(&mut file_map, target_name, path.clone());
                 }
             }
             continue;
@@ -1127,8 +1138,11 @@ mod tests {
         assert!(archive.by_name("Skin.json").is_err());
 
         let mut hud_bytes = Vec::new();
-        std::io::Read::read_to_end(&mut archive.by_name("skin.json").unwrap(), &mut hud_bytes)
-            .unwrap();
+        std::io::Read::read_to_end(
+            &mut archive.by_name("MainHUDComponents.json").unwrap(),
+            &mut hud_bytes,
+        )
+        .unwrap();
         assert_eq!(hud_bytes, b"{\"new\":true}");
 
         fs::remove_dir_all(&root).ok();

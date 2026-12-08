@@ -6,6 +6,7 @@ pub mod app;
 pub mod audio;
 pub mod state;
 pub mod textures;
+pub mod theme;
 pub mod views;
 pub mod worker;
 

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use eframe::egui;
@@ -8,9 +8,12 @@ use skinforge_core::mixer::{LaunchTarget, ManifestMixPlan, SlotAssignment, SlotS
 use skinforge_core::skin_ini::SkinIni;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActiveTab {
-    Category(ComponentCategory),
-    Colors,
+pub enum StudioScene {
+    Gameplay,
+    Hud,
+    Menus,
+    Audio,
+    SkinIni,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,16 +39,16 @@ impl HitJudgementKind {
             Self::Hit300 => "300",
             Self::Hit100 => "100",
             Self::Hit50 => "50",
-            Self::Miss => "MISS",
+            Self::Miss => "Miss",
         }
     }
 
     pub fn fallback_color(&self) -> egui::Color32 {
         match self {
-            Self::Hit300 => egui::Color32::from_rgb(100, 225, 255),
-            Self::Hit100 => egui::Color32::from_rgb(90, 235, 140),
-            Self::Hit50 => egui::Color32::from_rgb(255, 200, 90),
-            Self::Miss => egui::Color32::from_rgb(255, 85, 115),
+            Self::Hit300 => crate::theme::INFO_BLUE,
+            Self::Hit100 => crate::theme::POSITIVE,
+            Self::Hit50 => crate::theme::WARNING,
+            Self::Miss => crate::theme::NEGATIVE,
         }
     }
 }
@@ -65,6 +68,15 @@ pub fn truncate_text(text: &str, max_chars: usize) -> String {
     out
 }
 
+pub fn default_combo_colours() -> Vec<(u8, u8, u8)> {
+    vec![
+        (255, 102, 171), // #ff66ab
+        (51, 187, 238),  // #33bbee
+        (136, 255, 68),  // #88ff44
+        (255, 170, 34),  // #ffaa22
+    ]
+}
+
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub lazer_root: Option<PathBuf>,
@@ -79,33 +91,27 @@ pub struct AppState {
     pub new_skin_creator: String,
     pub slot_sources: HashMap<ComponentSlot, SlotSource>,
     pub combo_colours: Vec<(u8, u8, u8)>,
-    pub active_tab: ActiveTab,
+    pub active_combo_index: usize,
+    pub active_scene: StudioScene,
+    pub active_gameplay_subgroup: ComponentSubgroup,
+    pub show_library_popover: bool,
     pub status_message: Option<(String, bool)>,
     pub is_working: bool,
     pub launch_target: LaunchTarget,
-    pub show_advanced_cursor: bool,
-    pub show_advanced_gameplay: bool,
-    pub show_advanced_colors: bool,
     pub extended_ini: SkinIni,
     pub cursor_trail_history: Vec<(egui::Pos2, f64)>,
     pub last_hit_time: Option<f64>,
     pub last_hit_judgement: Option<(HitJudgementKind, f64)>,
+    pub last_hit_offset_ms: Option<i32>,
+    pub hit_error_history: Vec<f32>,
     pub inspected_slot: ComponentSlot,
     pub show_lazer_skins: bool,
     pub show_stable_skins: bool,
     pub skin_search_query: String,
-    pub expanded_subgroups: HashSet<ComponentSubgroup>,
+    pub donor_search_query: String,
     pub show_texture_viewer: bool,
     pub texture_viewer_scale: f32,
-}
-
-pub fn default_combo_colours() -> Vec<(u8, u8, u8)> {
-    vec![
-        (255, 102, 171), // #ff66ab
-        (51, 187, 238),  // #33bbee
-        (136, 255, 68),  // #88ff44
-        (255, 170, 34),  // #ffaa22
-    ]
+    pub prev_volume: f32,
 }
 
 impl Default for AppState {
@@ -113,21 +119,6 @@ impl Default for AppState {
         let mut slot_sources = HashMap::new();
         for slot in ComponentSlot::all() {
             slot_sources.insert(*slot, SlotSource::Base);
-        }
-
-        let mut expanded_subgroups = HashSet::new();
-        for cat in [
-            ComponentCategory::Cursor,
-            ComponentCategory::Gameplay,
-            ComponentCategory::Hud,
-            ComponentCategory::Interface,
-            ComponentCategory::Audio,
-        ] {
-            for &sub in ComponentSubgroup::subgroups_for_category(cat) {
-                if sub.default_expanded() {
-                    expanded_subgroups.insert(sub);
-                }
-            }
         }
 
         Self {
@@ -143,24 +134,27 @@ impl Default for AppState {
             new_skin_creator: "SkinForge".to_string(),
             slot_sources,
             combo_colours: default_combo_colours(),
-            active_tab: ActiveTab::Category(ComponentCategory::Cursor),
+            active_combo_index: 0,
+            active_scene: StudioScene::Gameplay,
+            active_gameplay_subgroup: ComponentSubgroup::HitCircles,
+            show_library_popover: false,
             status_message: None,
             is_working: false,
             launch_target: LaunchTarget::Lazer,
-            show_advanced_cursor: false,
-            show_advanced_gameplay: false,
-            show_advanced_colors: false,
             extended_ini: SkinIni::default(),
             cursor_trail_history: Vec::new(),
             last_hit_time: None,
             last_hit_judgement: None,
+            last_hit_offset_ms: None,
+            hit_error_history: Vec::new(),
             inspected_slot: ComponentSlot::Hitcircle,
             show_lazer_skins: true,
             show_stable_skins: true,
             skin_search_query: String::new(),
-            expanded_subgroups,
+            donor_search_query: String::new(),
             show_texture_viewer: false,
             texture_viewer_scale: 0.0,
+            prev_volume: 0.7,
         }
     }
 }
@@ -192,14 +186,57 @@ impl AppState {
             .count()
     }
 
-    pub fn toggle_subgroup(&mut self, subgroup: ComponentSubgroup) {
-        if !self.expanded_subgroups.remove(&subgroup) {
-            self.expanded_subgroups.insert(subgroup);
+    /// Returns the assigned source for a slot (defaults to `SlotSource::Base`).
+    pub fn slot_source(&self, slot: ComponentSlot) -> SlotSource {
+        self.slot_sources
+            .get(&slot)
+            .cloned()
+            .unwrap_or(SlotSource::Base)
+    }
+
+    pub fn select_slot(&mut self, slot: ComponentSlot) {
+        self.inspected_slot = slot;
+        if matches!(
+            slot.category(),
+            ComponentCategory::Cursor | ComponentCategory::Gameplay
+        ) {
+            self.active_gameplay_subgroup = slot.subgroup();
         }
     }
 
-    pub fn is_subgroup_expanded(&self, subgroup: ComponentSubgroup) -> bool {
-        self.expanded_subgroups.contains(&subgroup)
+    pub fn set_scene(&mut self, scene: StudioScene) {
+        self.active_scene = scene;
+        match scene {
+            StudioScene::Hud if self.inspected_slot.category() != ComponentCategory::Hud => {
+                self.inspected_slot = ComponentSlot::ScorebarBg;
+            }
+            StudioScene::Menus
+                if self.inspected_slot.category() != ComponentCategory::Interface =>
+            {
+                self.inspected_slot = ComponentSlot::MenuBackground;
+            }
+            StudioScene::Audio if !self.inspected_slot.is_audio() => {
+                self.inspected_slot = ComponentSlot::Hitnormal;
+            }
+            StudioScene::Gameplay
+                if !matches!(
+                    self.inspected_slot.category(),
+                    ComponentCategory::Cursor | ComponentCategory::Gameplay
+                ) =>
+            {
+                self.inspected_slot = ComponentSlot::Hitcircle;
+                self.active_gameplay_subgroup = ComponentSubgroup::HitCircles;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn active_combo_colour(&self) -> (u8, u8, u8) {
+        if self.combo_colours.is_empty() {
+            (255, 102, 171)
+        } else {
+            self.combo_colours[self.active_combo_index % self.combo_colours.len()]
+        }
     }
 
     pub fn batch_set_subgroup(&mut self, subgroup: ComponentSubgroup, donor_id: &str) {
@@ -216,6 +253,13 @@ impl AppState {
     }
 
     pub fn record_hit_judgement(&mut self, cycle: f32, time: f64) -> HitJudgementKind {
+        let (judgement, _) = self.record_note_hit(cycle, time);
+        judgement
+    }
+
+    /// Records a click on the hitcircle, computing timing offset in ms and hit judgement.
+    pub fn record_note_hit(&mut self, cycle: f32, time: f64) -> (HitJudgementKind, i32) {
+        let offset_ms = (((cycle - 0.88) * 300.0).round() as i32).clamp(-150, 150);
         let judgement = if cycle >= 0.72 {
             HitJudgementKind::Hit300
         } else if cycle >= 0.45 {
@@ -225,9 +269,15 @@ impl AppState {
         } else {
             HitJudgementKind::Miss
         };
+
         self.last_hit_time = Some(time);
         self.last_hit_judgement = Some((judgement, time));
-        judgement
+        self.last_hit_offset_ms = Some(offset_ms);
+        self.hit_error_history.push(offset_ms as f32);
+        if self.hit_error_history.len() > 12 {
+            self.hit_error_history.remove(0);
+        }
+        (judgement, offset_ms)
     }
 
     pub fn record_cursor_pos(&mut self, pos: egui::Pos2, time: f64) {
@@ -269,6 +319,7 @@ impl AppState {
             self.selected_base_skin_id = None;
             self.extended_ini = SkinIni::default();
             self.combo_colours = default_combo_colours();
+            self.active_combo_index = 0;
         } else {
             let base_valid = self
                 .selected_base_skin_id
@@ -288,8 +339,8 @@ impl AppState {
             self.new_skin_name = format!("{} + Mixed", truncate_text(&skin.name, 24));
             self.extended_ini = SkinIni::default();
             self.combo_colours = default_combo_colours();
+            self.active_combo_index = 0;
 
-            // Attempt to load base skin's skin.ini into extended_ini
             if let Some(ini_file) = skin
                 .files
                 .iter()
@@ -429,7 +480,6 @@ mod tests {
             state.slot_sources.get(&ComponentSlot::CursorTrail),
             Some(&SlotSource::Donor("donor_cat".to_string()))
         );
-        // Gameplay unaffected
         assert_eq!(
             state.slot_sources.get(&ComponentSlot::Hitcircle),
             Some(&SlotSource::Base)
@@ -457,7 +507,6 @@ mod tests {
         state.record_cursor_pos(egui::pos2(15.0, 15.0), 1.1);
         assert_eq!(state.cursor_trail_history.len(), 2);
 
-        // Advance time past 0.25s: old point at 1.0 should be pruned
         state.record_cursor_pos(egui::pos2(20.0, 20.0), 1.3);
         assert_eq!(state.cursor_trail_history.len(), 2);
         assert_eq!(state.cursor_trail_history[0].1, 1.1);
@@ -489,9 +538,9 @@ mod tests {
     fn visible_skins_filters_by_source_and_search_query() {
         let mut state = AppState::default();
         let mut s_lazer = make_skin("1", "Rafis HDDT", false, &["cursor.png"]);
-        s_lazer.source = skinforge_core::bridge::SkinSource::Lazer;
+        s_lazer.source = SkinSource::Lazer;
         let mut s_stable = make_skin("2", "WhiteCat 1.0", false, &["cursor.png"]);
-        s_stable.source = skinforge_core::bridge::SkinSource::Stable;
+        s_stable.source = SkinSource::Stable;
 
         state.set_installed_skins(vec![s_lazer, s_stable]);
         assert_eq!(state.visible_skins().len(), 2);
@@ -529,6 +578,7 @@ mod tests {
             state.last_hit_judgement,
             Some((HitJudgementKind::Miss, 4.0))
         );
+        assert_eq!(state.hit_error_history.len(), 4);
     }
 
     #[test]
@@ -544,14 +594,12 @@ mod tests {
         assert!(!state.installed_skins.iter().any(|s| s.id == "2"));
 
         state.set_slot_source(ComponentSlot::Cursor, SlotSource::Donor("3".to_string()));
-        // Reload with only s1 -> donor "3" must reset back to Base
         state.set_installed_skins(vec![s1]);
         assert_eq!(
             state.slot_sources.get(&ComponentSlot::Cursor),
             Some(&SlotSource::Base)
         );
 
-        // Reload with empty list -> base must clear
         state.set_installed_skins(vec![]);
         assert_eq!(state.selected_base_skin_id, None);
     }

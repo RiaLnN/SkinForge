@@ -452,7 +452,7 @@ impl ComponentSlot {
             Self::ScoreNumbers => "score-0.png",
             Self::InputOverlayBackground => "inputoverlay-background.png",
             Self::InputOverlayKey => "inputoverlay-key.png",
-            Self::HudLayout => "skin.json",
+            Self::HudLayout => "MainHUDComponents.json",
             Self::MenuBackground => "menu-background.jpg",
             Self::SongSelectTop => "songselect-top.png",
             Self::SelectionMode => "selection-mode.png",
@@ -541,7 +541,7 @@ impl ComponentSlot {
         let lower = info.filename.to_ascii_lowercase();
         let basename = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
         if *self == Self::HudLayout {
-            return basename == "skin.json";
+            return HUD_LAYOUT_FILES.contains(&basename);
         }
 
         let (_, ext) = split_extension(basename);
@@ -758,11 +758,20 @@ const INTERFACE_BASES: &[&str] = &[
 
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "ogg"];
 
+/// osu!lazer HUD layout JSON filenames (excludes `skininfo.json` metadata).
+pub const HUD_LAYOUT_FILES: &[&str] = &[
+    "mainhudcomponents.json",
+    "playfield.json",
+    "songselect.json",
+    "global.json",
+    "skin.json",
+];
+
 pub fn classify(filename: &str) -> ComponentInfo {
     let lower = filename.to_ascii_lowercase();
     let basename = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
 
-    if basename == "skin.json" {
+    if HUD_LAYOUT_FILES.contains(&basename) {
         return ComponentInfo {
             filename: filename.to_string(),
             category: ComponentCategory::Hud,
@@ -1255,8 +1264,12 @@ mod tests {
         assert!(ComponentSlot::ScorebarKi.matches_filename("scorebar-kidanger.png"));
         assert!(ComponentSlot::ScorebarKi.matches_filename("scorebar-kidanger2@2x.png"));
 
-        // HudLayout must ONLY match skin.json, never skin.ini / skin.png / skin.wav
+        // HudLayout must match osu!lazer layout JSONs, never skininfo.json / skin.ini / skin.png / skin.wav
         assert!(ComponentSlot::HudLayout.matches_filename("skin.json"));
+        assert!(ComponentSlot::HudLayout.matches_filename("MainHUDComponents.json"));
+        assert!(ComponentSlot::HudLayout.matches_filename("Playfield.json"));
+        assert!(ComponentSlot::HudLayout.matches_filename("SongSelect.json"));
+        assert!(!ComponentSlot::HudLayout.matches_filename("skininfo.json"));
         assert!(!ComponentSlot::HudLayout.matches_filename("skin.ini"));
         assert!(!ComponentSlot::HudLayout.matches_filename("skin.png"));
         assert!(!ComponentSlot::HudLayout.matches_filename("skin.wav"));

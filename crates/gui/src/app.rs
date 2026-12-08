@@ -1,4 +1,4 @@
-use eframe::egui::{self, Color32, Margin, Rounding, Stroke};
+use eframe::egui::{self, Margin};
 use skinforge_core::bridge::Skin;
 use skinforge_core::paths::{LazerInstallation, StableInstallation};
 use std::sync::mpsc::{Receiver, Sender};
@@ -6,7 +6,8 @@ use std::sync::mpsc::{Receiver, Sender};
 use crate::audio::AudioPlayer;
 use crate::state::AppState;
 use crate::textures::TextureCache;
-use crate::views::{categories, preview, sidebar};
+use crate::theme;
+use crate::views::{export_bar, inspector, stage, texture_viewer, top_bar};
 use crate::worker::{sanitize_skin_filename, ExportOskTask, WorkerTask};
 
 pub enum AppEvent {
@@ -19,70 +20,10 @@ pub enum AppEvent {
 pub struct MixerApp {
     pub state: AppState,
     pub textures: TextureCache,
+    pub logo_texture: Option<egui::TextureHandle>,
     pub audio: AudioPlayer,
     pub worker_tx: Sender<WorkerTask>,
     pub rx: Receiver<AppEvent>,
-}
-
-/// Applies an osu!-inspired warm dark-plum & pink theme across the application.
-fn apply_osu_pink_theme(ctx: &egui::Context) {
-    let mut style = (*ctx.style()).clone();
-    style.interaction.selectable_labels = false;
-    style.spacing.button_padding = egui::vec2(8.0, 5.0);
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-
-    let mut visuals = egui::Visuals::dark();
-
-    // Base surfaces with subtle osu! warm dark-magenta/plum undertone
-    visuals.panel_fill = Color32::from_rgb(22, 16, 27);
-    visuals.window_fill = Color32::from_rgb(27, 19, 33);
-    visuals.extreme_bg_color = Color32::from_rgb(15, 10, 19);
-    visuals.faint_bg_color = Color32::from_rgb(33, 23, 41);
-    visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(76, 48, 92));
-    visuals.window_rounding = Rounding::same(8.0);
-
-    // Non-interactive frames, separators & labels
-    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(29, 20, 36);
-    visuals.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(29, 20, 36);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(64, 42, 78));
-    visuals.widgets.noninteractive.fg_stroke =
-        Stroke::new(1.0_f32, Color32::from_rgb(240, 226, 246));
-    visuals.widgets.noninteractive.rounding = Rounding::same(6.0);
-
-    // Inactive buttons, ComboBoxes & inputs
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(42, 28, 52);
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(38, 25, 47);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(82, 52, 98));
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(238, 222, 245));
-    visuals.widgets.inactive.rounding = Rounding::same(6.0);
-
-    // Hovered widgets: warm rose-plum fill + signature osu! pink border (#ff66ab)
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(72, 38, 76);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(62, 33, 66);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(255, 102, 171));
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.hovered.rounding = Rounding::same(6.0);
-
-    // Active / pressed widgets
-    visuals.widgets.active.bg_fill = Color32::from_rgb(228, 64, 142);
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(205, 56, 128);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(255, 165, 210));
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.active.rounding = Rounding::same(6.0);
-
-    // Open ComboBox / menu header
-    visuals.widgets.open.bg_fill = Color32::from_rgb(58, 32, 66);
-    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(52, 28, 60);
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(255, 102, 171));
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.open.rounding = Rounding::same(6.0);
-
-    // Selected items (tabs, active skin, checkboxes, sliders)
-    visuals.selection.bg_fill = Color32::from_rgb(185, 48, 115);
-    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(255, 225, 240));
-
-    style.visuals = visuals;
-    ctx.set_style(style);
 }
 
 impl MixerApp {
@@ -95,7 +36,20 @@ impl MixerApp {
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         cc.egui_ctx.set_fonts(fonts);
 
-        apply_osu_pink_theme(&cc.egui_ctx);
+        theme::apply_studio_theme(&cc.egui_ctx);
+
+        let logo_texture = image::load_from_memory(include_bytes!("../../../docs/logo-64.png"))
+            .ok()
+            .map(|img| {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color_image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba.into_raw());
+                cc.egui_ctx.load_texture(
+                    "skinforge_logo",
+                    color_image,
+                    egui::TextureOptions::LINEAR,
+                )
+            });
 
         Self {
             state: AppState {
@@ -103,6 +57,7 @@ impl MixerApp {
                 ..AppState::default()
             },
             textures: TextureCache::new(),
+            logo_texture,
             audio: AudioPlayer::new(),
             worker_tx,
             rx,
@@ -159,6 +114,18 @@ impl MixerApp {
             let _ = self.worker_tx.send(WorkerTask::ExportOsk(Box::new(task)));
         }
     }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        ctx.input(|i| {
+            if i.key_pressed(egui::Key::Escape) {
+                self.state.show_texture_viewer = false;
+                self.state.show_library_popover = false;
+            }
+        });
+    }
 }
 
 impl eframe::App for MixerApp {
@@ -204,137 +171,79 @@ impl eframe::App for MixerApp {
             }
         }
 
-        let top_frame = egui::Frame::side_top_panel(&ctx.style())
-            .inner_margin(Margin::symmetric(16.0, 9.0))
-            .fill(Color32::from_rgb(25, 17, 31));
+        self.textures.poll_uploads(ctx);
+        self.handle_shortcuts(ctx);
 
-        egui::TopBottomPanel::top("top_status_panel")
+        // 1. Top Studio Bar (56px)
+        let top_frame = egui::Frame::none()
+            .fill(theme::BG_CARD)
+            .stroke(theme::hairline_stroke())
+            .inner_margin(Margin::symmetric(16.0, 12.0));
+
+        let mut base_btn_rect = None;
+        egui::TopBottomPanel::top("studio_top_bar")
+            .exact_height(56.0)
             .frame(top_frame)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.heading(
-                        egui::RichText::new("SkinForge")
-                            .strong()
-                            .color(Color32::from_rgb(255, 115, 180)),
-                    );
-
-                    ui.add_space(4.0);
-
-                    if ui
-                        .button(format!(
-                            "{} Refresh Skins",
-                            egui_phosphor::regular::ARROWS_CLOCKWISE
-                        ))
-                        .on_hover_text("Reload skins from osu!lazer and osu!stable")
-                        .clicked()
-                    {
-                        self.textures.clear();
-                        self.state.status_message = None;
-                        self.state.is_working = true;
-                        let _ = self.worker_tx.send(WorkerTask::LoadSkins {
-                            custom_lazer_root: self.state.custom_lazer_root.clone(),
-                            custom_stable_root: self.state.custom_stable_root.clone(),
-                        });
-                    }
-
-                    if self.state.is_working {
-                        ui.spinner();
-                        ui.label("Processing...");
-                    }
-                    if let Some((msg, is_err)) = &self.state.status_message {
-                        let color = if *is_err {
-                            Color32::from_rgb(255, 110, 130)
-                        } else {
-                            Color32::from_rgb(100, 240, 160)
-                        };
-                        ui.colored_label(color, msg);
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let mut vol_pct = (self.audio.volume() * 100.0).round();
-                        let slider = egui::Slider::new(&mut vol_pct, 0.0..=100.0)
-                            .suffix("%")
-                            .show_value(true);
-                        if ui
-                            .add_sized([115.0, 18.0], slider)
-                            .on_hover_text("Master audio preview volume")
-                            .changed()
-                        {
-                            self.audio.set_volume(vol_pct / 100.0);
-                        }
-
-                        let (icon, icon_color, tip) = if vol_pct <= 0.0 {
-                            (
-                                egui_phosphor::regular::SPEAKER_SLASH,
-                                Color32::from_rgb(145, 130, 155),
-                                "Audio muted (0%). Click to restore volume",
-                            )
-                        } else if vol_pct <= 50.0 {
-                            (
-                                egui_phosphor::regular::SPEAKER_LOW,
-                                Color32::from_rgb(255, 130, 188),
-                                "Master audio preview volume. Click to mute",
-                            )
-                        } else {
-                            (
-                                egui_phosphor::regular::SPEAKER_HIGH,
-                                Color32::from_rgb(255, 130, 188),
-                                "Master audio preview volume. Click to mute",
-                            )
-                        };
-
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(icon).size(15.0).color(icon_color),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text(tip)
-                            .clicked()
-                        {
-                            if vol_pct > 0.0 {
-                                self.audio.set_volume(0.0);
-                            } else {
-                                self.audio.set_volume(0.7);
-                            }
-                        }
-                    });
-                });
+                base_btn_rect = top_bar::render_top_bar(
+                    ui,
+                    &mut self.state,
+                    &self.audio,
+                    self.logo_texture.as_ref(),
+                );
             });
 
-        let side_frame = egui::Frame::side_top_panel(&ctx.style())
-            .inner_margin(Margin::symmetric(14.0, 12.0))
-            .fill(Color32::from_rgb(22, 16, 27));
+        // 2. Bottom Export Bar (56px)
+        let bottom_frame = egui::Frame::none()
+            .fill(theme::BG_CARD)
+            .stroke(theme::hairline_stroke())
+            .inner_margin(Margin::symmetric(16.0, 10.0));
 
-        egui::SidePanel::left("sidebar_panel")
-            .frame(side_frame)
-            .default_width(290.0)
-            .width_range(255.0..=350.0)
+        let mut should_export = false;
+        egui::TopBottomPanel::bottom("studio_export_bar")
+            .exact_height(56.0)
+            .frame(bottom_frame)
             .show(ctx, |ui| {
-                sidebar::render_sidebar(ui, &mut self.state, &self.worker_tx);
+                should_export = export_bar::render_export_bar(ui, &mut self.state);
             });
 
-        egui::SidePanel::right("preview_panel")
-            .frame(side_frame)
-            .default_width(375.0)
-            .width_range(320.0..=450.0)
+        if should_export {
+            self.dispatch_export_osk();
+        }
+
+        // 3. Right Slot Inspector & Visual Donor Strip (368px)
+        let inspector_frame = egui::Frame::none()
+            .fill(theme::BG_CARD)
+            .stroke(theme::hairline_stroke())
+            .inner_margin(Margin::same(0.0));
+
+        egui::SidePanel::right("studio_inspector_panel")
+            .frame(inspector_frame)
+            .default_width(368.0)
+            .width_range(336.0..=432.0)
             .show(ctx, |ui| {
-                let action =
-                    preview::render_preview(ui, &mut self.state, &mut self.textures, &self.audio);
-                if action == preview::PreviewAction::ExportOsk {
-                    self.dispatch_export_osk();
-                }
+                inspector::render_inspector(ui, &mut self.state, &mut self.textures, &self.audio);
             });
 
-        let central_frame = egui::Frame::central_panel(&ctx.style())
-            .inner_margin(Margin::symmetric(16.0, 12.0))
-            .fill(Color32::from_rgb(20, 14, 25));
+        // 4. Center Stage (Gameplay / HUD / Menus / Audio / skin.ini)
+        let stage_frame = egui::Frame::none()
+            .fill(theme::BG_APP)
+            .inner_margin(Margin::same(16.0));
 
         egui::CentralPanel::default()
-            .frame(central_frame)
+            .frame(stage_frame)
             .show(ctx, |ui| {
-                categories::render_categories(ui, &mut self.state, &mut self.textures, &self.audio);
+                stage::render_stage(ui, &mut self.state, &mut self.textures, &self.audio);
             });
+
+        // 5. Floating overlays: Skin Library Popover & Texture Viewer Modal
+        top_bar::render_library_popover(
+            ctx,
+            base_btn_rect,
+            &mut self.state,
+            &mut self.textures,
+            &self.worker_tx,
+        );
+        texture_viewer::render_texture_viewer_window(ctx, &mut self.state, &mut self.textures);
     }
 }
