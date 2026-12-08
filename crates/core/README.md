@@ -1,13 +1,12 @@
 # skinforge-core
 
-Core logic and CLI for **SkinForge** — skin mixing engine and Realm database bridge wrapper for osu!lazer.
+Core logic and CLI for **SkinForge** — read-only osu!lazer / osu!stable skin inspection and universal `.osk` mixing engine.
 
 ## Features
 
-- **Path Detection (`paths.rs`)**: Automatic cross-platform detection of osu!lazer data directory (`client.realm` and content-addressed `files/` storage) on Windows and Linux (including Flatpak).
-- **Process Guard (`process_guard.rs`)**: Process detection prevents concurrent Realm write conflicts while the game is running.
-- **Content-Addressed Storage (`storage.rs`)**: Streaming SHA-256 calculation and deduplicated file placement matching osu!lazer's storage layout (`files/<h0>/<h0h1>/<hash>`).
-- **Zero-Copy Mixing (`mixer.rs`)**: Manifest-based skin mixing that references existing file hashes across skins without copying duplicate bytes on disk.
-- **Realm Bridge Wrapper (`bridge.rs`)**: Safe interface for the C# dynamic Realm bridge with automatic timestamped `client.realm` backups before any write operation.
-- **`skin.ini` Parser & Serializer (`skin_ini.rs`)**: Reads, modifies, and merges configuration sections and combo colours.
-- **Component Classification (`categorize.rs`)**: Maps skin files and sprites to canonical slots across Cursor, Gameplay, Audio, and Interface categories.
+- **Path Detection (`paths.rs`)**: Automatic cross-platform detection of osu!lazer (`client.realm` + `files/`) and osu!stable (`Skins/`) directories on Windows, macOS, and Linux (including Flatpak & Wine).
+- **Read-Only Realm Bridge Wrapper (`bridge.rs`)**: Safe read-only interface for the C# dynamic Realm bridge (`dump-skins` with `IsReadOnly = true`). Never mutates `client.realm` directly, so osu! can stay running.
+- **Universal `.osk` Export & Launcher (`mixer.rs`)**: Packages mixed skins from osu!lazer, osu!stable, and custom files into `.osk` archives and launches them in osu!lazer or osu!stable for native import.
+- **Content-Addressed Storage (`storage.rs`)**: Streaming SHA-256 hashing and storage utilities matching osu!lazer's `files/<h0>/<h0h1>/<hash>` layout.
+- **`skin.ini` Parser & Serializer (`skin_ini.rs`)**: Reads, modifies, and merges `[General]`, `[Colours]`, and `[Fonts]` configuration sections while preserving `[Mania]` sections.
+- **Component Classification (`categorize.rs`)**: Maps skin files and sprites to canonical slots across Cursor, Gameplay, HUD, Interface, and Audio categories.

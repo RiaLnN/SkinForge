@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -8,6 +9,7 @@ use crate::error::{io_err, CoreResult};
 use crate::paths::hashed_storage_path;
 
 const READ_BUFFER_SIZE: usize = 1024 * 1024; // 1 MiB streaming buffer
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Computes the SHA-256 digest of a file in a streaming manner and returns a
 /// lowercase hex string matching osu!lazer's content-addressed storage format.
@@ -29,7 +31,6 @@ pub fn sha256_hex(path: &Path) -> CoreResult<String> {
 }
 
 fn hex_lowercase(bytes: &[u8]) -> String {
-    // Equivalent to format!("{:x}", ...) for an arbitrary byte slice.
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         s.push_str(&format!("{:02x}", b));
@@ -37,7 +38,27 @@ fn hex_lowercase(bytes: &[u8]) -> String {
     s
 }
 
-/// Result of storing a resource in osu!lazer's content-addressed storage.
+fn unique_temp_path(destination: &Path) -> PathBuf {
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    destination.with_extension(format!("tmp-{}-{seq}", std::process::id()))
+}
+
+fn finalize_temp_file(tmp_destination: &Path, destination: &Path) -> CoreResult<bool> {
+    match std::fs::rename(tmp_destination, destination) {
+        Ok(()) => Ok(false),
+        Err(err) => {
+            let _ = std::fs::remove_file(tmp_destination);
+            // Concurrent writer may have already finalized the exact same content hash (e.g. Windows).
+            if destination.is_file() {
+                Ok(true)
+            } else {
+                Err(io_err(destination)(err))
+            }
+        }
+    }
+}
+
+/// Result of storing a resource in content-addressed storage.
 #[derive(Debug, Clone)]
 pub struct StoredFile {
     pub hash: String,
@@ -52,7 +73,8 @@ pub struct StoredFile {
 /// it is not copied again.
 pub fn store_resource(files_dir: &Path, source: &Path) -> CoreResult<StoredFile> {
     let hash = sha256_hex(source)?;
-    let destination = hashed_storage_path(files_dir, &hash);
+    let destination =
+        hashed_storage_path(files_dir, &hash).expect("SHA-256 hex digest is always 64 ASCII chars");
 
     if destination.is_file() {
         return Ok(StoredFile {
@@ -66,26 +88,28 @@ pub fn store_resource(files_dir: &Path, source: &Path) -> CoreResult<StoredFile>
         std::fs::create_dir_all(parent).map_err(io_err(parent))?;
     }
 
-    // Copy to a temporary file alongside the destination and rename atomically
-    // so concurrent readers never observe a partially written file.
-    let tmp_destination = destination.with_extension("tmp-copy");
-    std::fs::copy(source, &tmp_destination).map_err(io_err(source))?;
-    std::fs::rename(&tmp_destination, &destination).map_err(io_err(&destination))?;
+    let tmp_destination = unique_temp_path(&destination);
+    if let Err(err) = std::fs::copy(source, &tmp_destination) {
+        let _ = std::fs::remove_file(&tmp_destination);
+        return Err(io_err(&tmp_destination)(err));
+    }
+    let already_present = finalize_temp_file(&tmp_destination, &destination)?;
 
     Ok(StoredFile {
         hash,
         destination,
-        already_present: false,
+        already_present,
     })
 }
 
 /// Stores a raw byte slice directly in the content-addressed storage directory `files_dir`
-/// at `files/<h0>/<h0h1>/<hash>`. Used for storing generated `skin.ini` content.
+/// at `files/<h0>/<h0h1>/<hash>`.
 pub fn store_resource_bytes(files_dir: &Path, bytes: &[u8]) -> CoreResult<StoredFile> {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     let hash = hex_lowercase(&hasher.finalize());
-    let destination = hashed_storage_path(files_dir, &hash);
+    let destination =
+        hashed_storage_path(files_dir, &hash).expect("SHA-256 hex digest is always 64 ASCII chars");
 
     if destination.is_file() {
         return Ok(StoredFile {
@@ -99,14 +123,17 @@ pub fn store_resource_bytes(files_dir: &Path, bytes: &[u8]) -> CoreResult<Stored
         std::fs::create_dir_all(parent).map_err(io_err(parent))?;
     }
 
-    let tmp_destination = destination.with_extension("tmp-copy");
-    std::fs::write(&tmp_destination, bytes).map_err(io_err(&tmp_destination))?;
-    std::fs::rename(&tmp_destination, &destination).map_err(io_err(&destination))?;
+    let tmp_destination = unique_temp_path(&destination);
+    if let Err(err) = std::fs::write(&tmp_destination, bytes) {
+        let _ = std::fs::remove_file(&tmp_destination);
+        return Err(io_err(&tmp_destination)(err));
+    }
+    let already_present = finalize_temp_file(&tmp_destination, &destination)?;
 
     Ok(StoredFile {
         hash,
         destination,
-        already_present: false,
+        already_present,
     })
 }
 

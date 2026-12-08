@@ -97,37 +97,51 @@ fn dedup_preserve_order(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 
 /// Returns the path to a hashed storage item: `files/<h0>/<h0h1>/<hash>`.
 /// This matches osu!lazer's content-addressed storage layout.
-pub fn hashed_storage_path(files_dir: &Path, hash_hex: &str) -> PathBuf {
+/// Returns `None` if `hash_hex` is too short, non-ASCII, or contains path separators.
+pub fn hashed_storage_path(files_dir: &Path, hash_hex: &str) -> Option<PathBuf> {
+    if hash_hex.len() < 2 || !hash_hex.is_ascii() || hash_hex.contains(['/', '\\']) {
+        return None;
+    }
     let first = &hash_hex[0..1];
     let first_two = &hash_hex[0..2];
-    files_dir.join(first).join(first_two).join(hash_hex)
+    Some(files_dir.join(first).join(first_two).join(hash_hex))
 }
 
 /// Locates the compiled `realm-bridge` binary next to the current executable,
 /// inside a `bridge/` subdirectory, in standard .NET output directories, or in working directory.
 pub fn find_realm_bridge_binary() -> Option<PathBuf> {
     let mut candidates = Vec::new();
+    let names: &[&str] = if cfg!(windows) {
+        &["realm-bridge.exe", "realm-bridge"]
+    } else {
+        &["realm-bridge", "realm-bridge.exe"]
+    };
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            // Bundled in package root
-            candidates.push(dir.join("realm-bridge"));
-            candidates.push(dir.join("realm-bridge.exe"));
-            // Bundled in bridge/ subdirectory (standard distribution layout)
-            candidates.push(dir.join("bridge/realm-bridge"));
-            candidates.push(dir.join("bridge/realm-bridge.exe"));
+            for name in names {
+                candidates.push(dir.join(name));
+            }
+            for name in names {
+                candidates.push(dir.join("bridge").join(name));
+            }
         }
     }
 
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("bridge/realm-bridge"));
-        candidates.push(cwd.join("bridge/realm-bridge.exe"));
-        candidates.push(cwd.join("realm-bridge/bin/Release/net8.0/realm-bridge"));
-        candidates.push(cwd.join("realm-bridge/bin/Debug/net8.0/realm-bridge"));
-        candidates.push(cwd.join("realm-bridge/bin/Release/net8.0/realm-bridge.exe"));
-        candidates.push(cwd.join("realm-bridge/bin/Debug/net8.0/realm-bridge.exe"));
-        candidates.push(cwd.join("../realm-bridge/bin/Release/net8.0/realm-bridge"));
-        candidates.push(cwd.join("../realm-bridge/bin/Debug/net8.0/realm-bridge"));
+        for name in names {
+            candidates.push(cwd.join("bridge").join(name));
+        }
+        for rel_dir in [
+            "realm-bridge/bin/Release/net8.0",
+            "realm-bridge/bin/Debug/net8.0",
+            "../realm-bridge/bin/Release/net8.0",
+            "../realm-bridge/bin/Debug/net8.0",
+        ] {
+            for name in names {
+                candidates.push(cwd.join(rel_dir).join(name));
+            }
+        }
     }
 
     candidates.into_iter().find(|c| c.is_file())
@@ -260,8 +274,8 @@ pub fn scan_stable_skins(skins_dir: &Path) -> Vec<crate::bridge::Skin> {
 
     let mut folder_paths: Vec<PathBuf> = read_dir
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
         .map(|e| e.path())
+        .filter(|p| p.is_dir())
         .collect();
 
     folder_paths.sort_by(|a, b| {
@@ -292,7 +306,11 @@ pub fn scan_stable_skins(skins_dir: &Path) -> Vec<crate::bridge::Skin> {
         let mut files = Vec::new();
         let mut ini_path: Option<PathBuf> = None;
 
-        for entry in walkdir::WalkDir::new(&folder).min_depth(1).max_depth(3) {
+        for entry in walkdir::WalkDir::new(&folder)
+            .follow_links(true)
+            .min_depth(1)
+            .max_depth(3)
+        {
             let Ok(entry) = entry else { continue };
             if !entry.file_type().is_file() {
                 continue;
@@ -377,8 +395,12 @@ mod tests {
     #[test]
     fn hashed_storage_path_matches_lazer_layout() {
         let files_dir = PathBuf::from("/tmp/files");
-        let path = hashed_storage_path(&files_dir, "3a7fbe21...");
+        let path = hashed_storage_path(&files_dir, "3a7fbe21...").unwrap();
         assert_eq!(path, PathBuf::from("/tmp/files/3/3a/3a7fbe21..."));
+        assert!(hashed_storage_path(&files_dir, "").is_none());
+        assert!(hashed_storage_path(&files_dir, "a").is_none());
+        assert!(hashed_storage_path(&files_dir, "яб").is_none());
+        assert!(hashed_storage_path(&files_dir, "../etc").is_none());
     }
 
     #[test]

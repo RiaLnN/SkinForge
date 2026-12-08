@@ -2,7 +2,7 @@ using System.Text.Json.Serialization;
 
 namespace RealmBridge;
 
-// ---------- Вывод команды dump-skins ----------
+// ---------- Output of dump-skins command ----------
 
 internal sealed class SkinDto
 {
@@ -40,7 +40,7 @@ internal sealed class SkinFileDto
     public string FileHash { get; set; } = string.Empty;
 }
 
-// ---------- Общий конверт результата ----------
+// ---------- Common response envelope ----------
 
 internal sealed class BridgeResult
 {
@@ -52,59 +52,4 @@ internal sealed class BridgeResult
 
     [JsonPropertyName("data")]
     public object? Data { get; set; }
-}
-
-// ---------- Входной формат патча (apply-patch) ----------
-//
-// Пример файла патча:
-// {
-//   "operations": [
-//     { "op": "duplicate_skin", "source_id": "GUID", "new_id": "GUID",
-//       "name": "My mixed skin", "creator": "me" },
-//     { "op": "add_file", "skin_id": "GUID", "filename": "cursor.png",
-//       "file_hash": "abcd...sha256hex" },
-//     { "op": "remove_file", "skin_id": "GUID", "filename": "cursor-trail.png" },
-//     { "op": "soft_delete_skin", "id": "GUID" }
-//   ]
-// }
-//
-// Все операции одного файла патча применяются в ОДНОЙ write-транзакции:
-// либо все успешно, либо ни одна (realm.Write откатывается целиком при исключении).
-
-internal sealed class PatchFile
-{
-    [JsonPropertyName("operations")]
-    public List<PatchOperation> Operations { get; set; } = new();
-}
-
-internal sealed class PatchOperation
-{
-    [JsonPropertyName("op")]
-    public string Op { get; set; } = string.Empty;
-
-    // duplicate_skin
-    [JsonPropertyName("source_id")]
-    public string? SourceId { get; set; }
-
-    [JsonPropertyName("new_id")]
-    public string? NewId { get; set; }
-
-    [JsonPropertyName("name")]
-    public string? Name { get; set; }
-
-    [JsonPropertyName("creator")]
-    public string? Creator { get; set; }
-
-    // add_file / remove_file / soft_delete_skin
-    [JsonPropertyName("skin_id")]
-    public string? SkinId { get; set; }
-
-    [JsonPropertyName("id")]
-    public string? Id { get; set; }
-
-    [JsonPropertyName("filename")]
-    public string? Filename { get; set; }
-
-    [JsonPropertyName("file_hash")]
-    public string? FileHash { get; set; }
 }

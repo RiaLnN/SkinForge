@@ -7,7 +7,9 @@ use std::path::Path;
 use crate::state::AppState;
 
 pub struct TextureCache {
-    cache: HashMap<String, egui::TextureHandle>,
+    /// Maps a cache key to `Some(handle)` on successful decode or `None` on failed/unreadable files
+    /// (negative caching avoids re-reading 0-byte placeholder PNGs or invalid images every frame).
+    cache: HashMap<String, Option<egui::TextureHandle>>,
 }
 
 impl Default for TextureCache {
@@ -31,23 +33,11 @@ impl TextureCache {
     ) -> Option<&egui::TextureHandle> {
         if !self.cache.contains_key(hash) {
             let files_dir = files_dir?;
-            let path = skinforge_core::paths::hashed_storage_path(files_dir, hash);
-            if let Ok(bytes) = std::fs::read(&path) {
-                if let Ok(img) = image::load_from_memory(&bytes) {
-                    let rgba = img.to_rgba8();
-                    let size = [rgba.width() as usize, rgba.height() as usize];
-                    let color_image =
-                        egui::ColorImage::from_rgba_unmultiplied(size, &rgba.into_raw());
-                    let handle = ctx.load_texture(
-                        format!("tex_{hash}"),
-                        color_image,
-                        egui::TextureOptions::LINEAR,
-                    );
-                    self.cache.insert(hash.to_string(), handle);
-                }
-            }
+            let path = skinforge_core::paths::hashed_storage_path(files_dir, hash)?;
+            let loaded = load_texture_from_path(ctx, &path, format!("tex_{hash}"));
+            self.cache.insert(hash.to_string(), loaded);
         }
-        self.cache.get(hash)
+        self.cache.get(hash).and_then(|opt| opt.as_ref())
     }
 
     pub fn get_or_load_path(
@@ -57,22 +47,10 @@ impl TextureCache {
     ) -> Option<&egui::TextureHandle> {
         let key = path.to_string_lossy().to_string();
         if !self.cache.contains_key(&key) {
-            if let Ok(bytes) = std::fs::read(path) {
-                if let Ok(img) = image::load_from_memory(&bytes) {
-                    let rgba = img.to_rgba8();
-                    let size = [rgba.width() as usize, rgba.height() as usize];
-                    let color_image =
-                        egui::ColorImage::from_rgba_unmultiplied(size, &rgba.into_raw());
-                    let handle = ctx.load_texture(
-                        format!("tex_custom_{key}"),
-                        color_image,
-                        egui::TextureOptions::LINEAR,
-                    );
-                    self.cache.insert(key.clone(), handle);
-                }
-            }
+            let loaded = load_texture_from_path(ctx, path, format!("tex_custom_{key}"));
+            self.cache.insert(key.clone(), loaded);
         }
-        self.cache.get(&key)
+        self.cache.get(&key).and_then(|opt| opt.as_ref())
     }
 
     pub fn get_or_load_slot(
@@ -85,9 +63,27 @@ impl TextureCache {
         self.get_or_load_path(ctx, &path)
     }
 
+    pub fn invalidate_path(&mut self, path: &Path) {
+        let key = path.to_string_lossy().to_string();
+        self.cache.remove(&key);
+    }
+
     pub fn clear(&mut self) {
         self.cache.clear();
     }
+}
+
+fn load_texture_from_path(
+    ctx: &egui::Context,
+    path: &Path,
+    name: String,
+) -> Option<egui::TextureHandle> {
+    let bytes = std::fs::read(path).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba.into_raw());
+    Some(ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR))
 }
 
 /// Resolves the `(Skin, SkinFile)` pair to display for a slot considering the selected source
@@ -182,19 +178,37 @@ fn find_skin_file_for_slot(
         });
     }
 
+    if slot == ComponentSlot::HudLayout {
+        return skin
+            .files
+            .iter()
+            .find(|f| f.filename.eq_ignore_ascii_case("skin.json"));
+    }
+
     let name_no_ext = target_name
         .strip_suffix(".png")
         .or_else(|| target_name.strip_suffix(".jpg"))
         .unwrap_or(target_name);
-    let target_2x = format!("{name_no_ext}@2x.png");
+    let target_2x_png = format!("{name_no_ext}@2x.png");
+    let target_2x_jpg = format!("{name_no_ext}@2x.jpg");
 
     // Look for @2x first, then 1x, then any matching file for slot
     if let Some(f) = skin
         .files
         .iter()
-        .find(|f| f.filename.eq_ignore_ascii_case(&target_2x))
+        .find(|f| f.filename.eq_ignore_ascii_case(&target_2x_png))
     {
         return Some(f);
+    }
+
+    if target_name.ends_with(".jpg") {
+        if let Some(f) = skin
+            .files
+            .iter()
+            .find(|f| f.filename.eq_ignore_ascii_case(&target_2x_jpg))
+        {
+            return Some(f);
+        }
     }
 
     if let Some(f) = skin

@@ -1,17 +1,36 @@
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use skinforge_core::{
-    bridge::RealmBridge,
-    categorize::ComponentCategory,
-    mixer::{self, MixPlan, ReplacementSelection},
-    paths, process_guard,
+    bridge::{RealmBridge, Skin},
+    categorize::{ComponentCategory, ComponentSlot},
+    mixer::{self, LaunchTarget, ManifestMixPlan, SlotAssignment, SlotSource},
+    paths,
+    skin_ini::SkinIni,
+    CoreError, CoreResult,
 };
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliLaunchTarget {
+    None,
+    Lazer,
+    Stable,
+}
+
+impl From<CliLaunchTarget> for LaunchTarget {
+    fn from(value: CliLaunchTarget) -> Self {
+        match value {
+            CliLaunchTarget::None => LaunchTarget::None,
+            CliLaunchTarget::Lazer => LaunchTarget::Lazer,
+            CliLaunchTarget::Stable => LaunchTarget::Stable,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
     name = "skinforge-cli",
-    about = "SkinForge CLI for osu!lazer - skin mixing and Realm bridge management"
+    about = "SkinForge CLI for osu!lazer & osu!stable — read-only skin inspection and .osk export"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -25,15 +44,13 @@ enum Commands {
         #[arg(long)]
         lazer_path: Option<PathBuf>,
     },
-    /// Check whether osu! (stable or lazer) is currently running.
-    CheckRunning,
-    /// Calculate SHA-256 for a file and determine its destination in files/ storage.
+    /// Calculate SHA-256 for a file and print its osu!lazer content-addressed storage path (read-only).
     HashFile {
         path: PathBuf,
         #[arg(long)]
         files_dir: PathBuf,
     },
-    /// Invoke realm-bridge dump-skins to inspect installed skins.
+    /// Invoke realm-bridge dump-skins (read-only) to inspect installed osu!lazer skins.
     DumpSkins {
         #[arg(long)]
         bridge_binary: PathBuf,
@@ -44,42 +61,39 @@ enum Commands {
     InspectDonor {
         /// Path to skin directory.
         donor: PathBuf,
-        #[arg(long)]
-        extract_to: Option<PathBuf>,
     },
-    /// Build a Realm patch from a donor directory and export it as JSON.
-    BuildPatch {
-        donor: PathBuf,
+    /// Export a mixed skin as a universal .osk archive and optionally open it in osu!.
+    ExportOsk {
+        /// Path to osu!lazer client.realm (optional if using --stable-skins-dir).
         #[arg(long)]
-        extract_to: Option<PathBuf>,
+        db: Option<PathBuf>,
+        /// Path to realm-bridge binary (required when --db is provided).
         #[arg(long)]
-        files_dir: PathBuf,
+        bridge_binary: Option<PathBuf>,
+        /// Path to osu!lazer files/ directory (defaults to sibling of --db).
+        #[arg(long)]
+        files_dir: Option<PathBuf>,
+        /// Path to osu!stable Skins/ directory.
+        #[arg(long)]
+        stable_skins_dir: Option<PathBuf>,
+        /// ID of the base skin.
         #[arg(long)]
         base_skin_id: String,
+        /// Optional ID of a donor skin to apply for all cursor/gameplay/audio slots.
+        #[arg(long)]
+        donor_skin_id: Option<String>,
+        /// Name of the exported skin in skin.ini.
         #[arg(long)]
         name: String,
-        #[arg(long)]
+        /// Creator of the exported skin in skin.ini.
+        #[arg(long, default_value = "SkinForge")]
         creator: String,
+        /// Output .osk file path.
         #[arg(long)]
         out: PathBuf,
-    },
-    /// Full cycle: assemble patch from donor and apply it directly via realm-bridge.
-    ApplyMix {
-        donor: PathBuf,
-        #[arg(long)]
-        extract_to: Option<PathBuf>,
-        #[arg(long)]
-        bridge_binary: PathBuf,
-        #[arg(long)]
-        db: PathBuf,
-        #[arg(long)]
-        files_dir: PathBuf,
-        #[arg(long)]
-        base_skin_id: String,
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        creator: String,
+        /// Optionally launch the exported .osk file in osu!lazer or osu!stable.
+        #[arg(long, value_enum, default_value_t = CliLaunchTarget::None)]
+        launch: CliLaunchTarget,
     },
 }
 
@@ -88,45 +102,31 @@ fn main() {
 
     let result = match cli.command {
         Commands::FindLazer { lazer_path } => run_find_lazer(lazer_path),
-        Commands::CheckRunning => run_check_running(),
         Commands::HashFile { path, files_dir } => run_hash_file(&path, &files_dir),
         Commands::DumpSkins { bridge_binary, db } => run_dump_skins(&bridge_binary, &db),
-        Commands::InspectDonor { donor, extract_to } => run_inspect_donor(&donor, extract_to),
-        Commands::BuildPatch {
-            donor,
-            extract_to,
+        Commands::InspectDonor { donor } => run_inspect_donor(&donor),
+        Commands::ExportOsk {
+            db,
+            bridge_binary,
             files_dir,
+            stable_skins_dir,
             base_skin_id,
+            donor_skin_id,
             name,
             creator,
             out,
-        } => run_build_patch(
-            &donor,
-            extract_to,
-            &files_dir,
+            launch,
+        } => run_export_osk(
+            db,
+            bridge_binary,
+            files_dir,
+            stable_skins_dir,
             base_skin_id,
+            donor_skin_id,
             name,
             creator,
             &out,
-        ),
-        Commands::ApplyMix {
-            donor,
-            extract_to,
-            bridge_binary,
-            db,
-            files_dir,
-            base_skin_id,
-            name,
-            creator,
-        } => run_apply_mix(
-            &donor,
-            extract_to,
-            &bridge_binary,
-            &db,
-            &files_dir,
-            base_skin_id,
-            name,
-            creator,
+            launch.into(),
         ),
     };
 
@@ -136,7 +136,7 @@ fn main() {
     }
 }
 
-fn run_find_lazer(lazer_path: Option<PathBuf>) -> skinforge_core::CoreResult<()> {
+fn run_find_lazer(lazer_path: Option<PathBuf>) -> CoreResult<()> {
     let installation = paths::resolve_lazer_root_with_override(lazer_path)?;
     println!("root:         {}", installation.root.display());
     println!("client.realm: {}", installation.client_realm.display());
@@ -144,53 +144,31 @@ fn run_find_lazer(lazer_path: Option<PathBuf>) -> skinforge_core::CoreResult<()>
     Ok(())
 }
 
-fn run_check_running() -> skinforge_core::CoreResult<()> {
-    let running = process_guard::find_running_game_processes();
-    if running.is_empty() {
-        println!("osu! is not running — database is safe to access.");
-    } else {
-        for p in running {
-            println!(
-                "found running game process: pid={} name='{}'",
-                p.pid, p.name
-            );
-        }
-    }
+fn run_hash_file(path: &Path, files_dir: &Path) -> CoreResult<()> {
+    let hash = skinforge_core::storage::sha256_hex(path)?;
+    let destination = paths::hashed_storage_path(files_dir, &hash)
+        .expect("SHA-256 hex digest is always 64 ASCII chars");
+    println!("hash:        {hash}");
+    println!("destination: {}", destination.display());
+    println!("exists:      {}", destination.is_file());
     Ok(())
 }
 
-fn run_hash_file(path: &Path, files_dir: &Path) -> skinforge_core::CoreResult<()> {
-    let stored = skinforge_core::storage::store_resource(files_dir, path)?;
-    println!("hash:        {}", stored.hash);
-    println!("destination: {}", stored.destination.display());
-    println!("dedup_hit:   {}", stored.already_present);
-    Ok(())
-}
-
-fn run_dump_skins(bridge_binary: &Path, db: &Path) -> skinforge_core::CoreResult<()> {
+fn run_dump_skins(bridge_binary: &Path, db: &Path) -> CoreResult<()> {
     let bridge = RealmBridge::new(bridge_binary)?;
     let skins = bridge.dump_skins(db)?;
     println!("{}", serde_json::to_string_pretty(&skins).unwrap());
     Ok(())
 }
 
-fn resolve_donor_root(
-    donor: &Path,
-    _extract_to: Option<PathBuf>,
-) -> skinforge_core::CoreResult<PathBuf> {
-    if donor.is_dir() {
-        return Ok(donor.to_path_buf());
+fn run_inspect_donor(donor: &Path) -> CoreResult<()> {
+    if !donor.is_dir() {
+        return Err(CoreError::MixFailed(format!(
+            "'{}' is not a directory",
+            donor.display()
+        )));
     }
-
-    Err(skinforge_core::CoreError::BackupFailed(format!(
-        "'{}' is not a directory",
-        donor.display()
-    )))
-}
-
-fn run_inspect_donor(donor: &Path, extract_to: Option<PathBuf>) -> skinforge_core::CoreResult<()> {
-    let root = resolve_donor_root(donor, extract_to)?;
-    let loaded = mixer::load_donor(&root)?;
+    let loaded = mixer::load_donor(donor)?;
 
     println!(
         "skin.ini Name:   {}",
@@ -204,10 +182,11 @@ fn run_inspect_donor(donor: &Path, extract_to: Option<PathBuf>) -> skinforge_cor
     println!();
 
     for category in [
-        ComponentCategory::Gameplay,
         ComponentCategory::Cursor,
-        ComponentCategory::Audio,
+        ComponentCategory::Gameplay,
+        ComponentCategory::Hud,
         ComponentCategory::Interface,
+        ComponentCategory::Audio,
         ComponentCategory::Other,
     ] {
         let items = loaded.components_by_category(category);
@@ -221,87 +200,93 @@ fn run_inspect_donor(donor: &Path, extract_to: Option<PathBuf>) -> skinforge_cor
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_build_patch(
-    donor: &Path,
-    extract_to: Option<PathBuf>,
-    files_dir: &Path,
+fn run_export_osk(
+    db: Option<PathBuf>,
+    bridge_binary: Option<PathBuf>,
+    files_dir: Option<PathBuf>,
+    stable_skins_dir: Option<PathBuf>,
     base_skin_id: String,
+    donor_skin_id: Option<String>,
     name: String,
     creator: String,
     out: &Path,
-) -> skinforge_core::CoreResult<()> {
-    let plan = build_plan_from_donor(donor, extract_to, files_dir, base_skin_id, name, creator)?;
-    let generated = mixer::build_patch(files_dir, &plan)?;
+    launch: LaunchTarget,
+) -> CoreResult<()> {
+    let mut installed_skins: Vec<Skin> = Vec::new();
+    let mut resolved_files_dir = files_dir;
+    let mut resolved_stable_root: Option<PathBuf> = None;
 
-    #[derive(serde::Serialize)]
-    struct PatchFileOut<'a> {
-        operations: &'a [skinforge_core::bridge::PatchOperation],
+    if let Some(db_path) = db {
+        let bin = bridge_binary
+            .or_else(paths::find_realm_bridge_binary)
+            .ok_or_else(|| CoreError::BridgeBinaryMissing(PathBuf::from("realm-bridge")))?;
+        let bridge = RealmBridge::new(bin)?;
+        installed_skins.extend(bridge.dump_skins(&db_path)?);
+        if resolved_files_dir.is_none() {
+            resolved_files_dir = db_path.parent().map(|p| p.join("files"));
+        }
     }
 
-    let json = serde_json::to_string_pretty(&PatchFileOut {
-        operations: &generated.operations,
-    })
-    .unwrap();
-    std::fs::write(out, json).map_err(|e| skinforge_core::CoreError::Io {
-        path: out.to_path_buf(),
-        source: e,
-    })?;
+    if let Some(stable_dir) = stable_skins_dir {
+        if let Some(inst) = paths::resolve_stable_root_with_override(Some(stable_dir.clone())) {
+            resolved_stable_root = Some(inst.root);
+            installed_skins.extend(paths::scan_stable_skins(&inst.skins_dir));
+        } else {
+            installed_skins.extend(paths::scan_stable_skins(&stable_dir));
+        }
+    }
 
-    println!("new_skin_id: {}", generated.new_skin_id);
-    println!("operations:  {}", generated.operations.len());
-    println!("patch saved to {}", out.display());
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_apply_mix(
-    donor: &Path,
-    extract_to: Option<PathBuf>,
-    bridge_binary: &Path,
-    db: &Path,
-    files_dir: &Path,
-    base_skin_id: String,
-    name: String,
-    creator: String,
-) -> skinforge_core::CoreResult<()> {
-    let plan = build_plan_from_donor(donor, extract_to, files_dir, base_skin_id, name, creator)?;
-    let generated = mixer::build_patch(files_dir, &plan)?;
-
-    let bridge = RealmBridge::new(bridge_binary)?;
-    let outcome = bridge.apply_patch(db, generated.operations)?;
-
-    println!("new skin ID:      {}", generated.new_skin_id);
-    println!("database backup:  {}", outcome.backup_path.display());
-    println!("result:           {}", outcome.applied_operations);
-    Ok(())
-}
-
-fn build_plan_from_donor(
-    donor: &Path,
-    extract_to: Option<PathBuf>,
-    files_dir: &Path,
-    base_skin_id: String,
-    name: String,
-    creator: String,
-) -> skinforge_core::CoreResult<MixPlan> {
-    let root = resolve_donor_root(donor, extract_to)?;
-    let loaded = mixer::load_donor(&root)?;
-
-    let replacements = loaded
-        .components
+    let base_skin = installed_skins
         .iter()
-        .map(|c| ReplacementSelection {
-            target_filename: c.filename.clone(),
-            source_path: loaded.resource_path(&c.filename),
-        })
-        .collect();
+        .find(|s| s.id == base_skin_id)
+        .ok_or_else(|| CoreError::MixFailed(format!("Base skin '{base_skin_id}' not found")))?;
 
-    let _ = files_dir;
+    let mut ini = base_skin
+        .files
+        .iter()
+        .find(|f| f.filename.eq_ignore_ascii_case("skin.ini"))
+        .and_then(|f| base_skin.resolve_file_path(resolved_files_dir.as_deref(), f))
+        .and_then(|p| SkinIni::read_from_file(&p).ok())
+        .unwrap_or_default();
 
-    Ok(MixPlan {
+    ini.set_general("Name", &name);
+    ini.set_general("Author", &creator);
+    if ini.general("Version").is_none() {
+        ini.set_general("Version", "latest");
+    }
+
+    let slots = match donor_skin_id {
+        Some(donor_id) => ComponentSlot::all()
+            .iter()
+            .map(|&slot| SlotAssignment {
+                slot,
+                source: SlotSource::Donor(donor_id.clone()),
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+
+    let plan = ManifestMixPlan {
         base_skin_id,
         new_skin_name: name,
         new_skin_creator: creator,
-        replacements,
-    })
+        slots,
+    };
+
+    let ini_text = ini.to_string();
+    mixer::export_osk(
+        resolved_files_dir.as_deref(),
+        &installed_skins,
+        &plan,
+        Some(&ini_text),
+        out,
+    )?;
+    println!("exported .osk to {}", out.display());
+
+    if launch != LaunchTarget::None {
+        mixer::launch_osk_with_target(out, launch, resolved_stable_root.as_deref())?;
+        println!("launched {} in {:?}", out.display(), launch);
+    }
+
+    Ok(())
 }

@@ -99,6 +99,15 @@ pub struct AppState {
     pub texture_viewer_scale: f32,
 }
 
+pub fn default_combo_colours() -> Vec<(u8, u8, u8)> {
+    vec![
+        (255, 102, 171), // #ff66ab
+        (51, 187, 238),  // #33bbee
+        (136, 255, 68),  // #88ff44
+        (255, 170, 34),  // #ffaa22
+    ]
+}
+
 impl Default for AppState {
     fn default() -> Self {
         let mut slot_sources = HashMap::new();
@@ -133,12 +142,7 @@ impl Default for AppState {
             new_skin_name: "Mixed Skin".to_string(),
             new_skin_creator: "SkinForge".to_string(),
             slot_sources,
-            combo_colours: vec![
-                (255, 102, 171), // #ff66ab
-                (51, 187, 238),  // #33bbee
-                (136, 255, 68),  // #88ff44
-                (255, 170, 34),  // #ffaa22
-            ],
+            combo_colours: default_combo_colours(),
             active_tab: ActiveTab::Category(ComponentCategory::Cursor),
             status_message: None,
             is_working: false,
@@ -245,14 +249,27 @@ impl AppState {
     }
 
     /// Loads skin list from database and/or osu!stable folder, filtering out built-in protected skins
-    /// (Protected == true) and empty skins with zero files.
+    /// (`Protected == true`), soft-deleted skins (`DeletePending == true`), and empty skins with zero files.
     pub fn set_installed_skins(&mut self, skins: Vec<Skin>) {
         self.installed_skins = skins
             .into_iter()
-            .filter(|s| !s.is_protected && !s.files.is_empty())
+            .filter(|s| !s.is_protected && !s.delete_pending && !s.files.is_empty())
             .collect();
 
-        if !self.installed_skins.is_empty() {
+        // Reset any donor slot assignments pointing to skins that are no longer loaded
+        for source in self.slot_sources.values_mut() {
+            if let SlotSource::Donor(donor_id) = source {
+                if !self.installed_skins.iter().any(|s| &s.id == donor_id) {
+                    *source = SlotSource::Base;
+                }
+            }
+        }
+
+        if self.installed_skins.is_empty() {
+            self.selected_base_skin_id = None;
+            self.extended_ini = SkinIni::default();
+            self.combo_colours = default_combo_colours();
+        } else {
             let base_valid = self
                 .selected_base_skin_id
                 .as_ref()
@@ -264,11 +281,13 @@ impl AppState {
         }
     }
 
-    /// Selects a base skin and sets the default new skin name.
+    /// Selects a base skin and resets/loads its `skin.ini` settings and combo colours.
     pub fn select_base_skin(&mut self, skin_id: &str) {
         if let Some(skin) = self.installed_skins.iter().find(|s| s.id == skin_id) {
             self.selected_base_skin_id = Some(skin.id.clone());
             self.new_skin_name = format!("{} + Mixed", truncate_text(&skin.name, 24));
+            self.extended_ini = SkinIni::default();
+            self.combo_colours = default_combo_colours();
 
             // Attempt to load base skin's skin.ini into extended_ini
             if let Some(ini_file) = skin
@@ -324,7 +343,7 @@ impl AppState {
     }
 
     /// Assembles a `ManifestMixPlan` from the current UI configuration.
-    pub fn build_mix_plan(&self, custom_skin_ini_hash: Option<String>) -> Option<ManifestMixPlan> {
+    pub fn build_mix_plan(&self) -> Option<ManifestMixPlan> {
         let base_id = self.selected_base_skin_id.clone()?;
         let slots = self
             .slot_sources
@@ -340,7 +359,6 @@ impl AppState {
             new_skin_name: self.new_skin_name.clone(),
             new_skin_creator: self.new_skin_creator.clone(),
             slots,
-            custom_skin_ini_hash,
         })
     }
 }
@@ -511,5 +529,45 @@ mod tests {
             state.last_hit_judgement,
             Some((HitJudgementKind::Miss, 4.0))
         );
+    }
+
+    #[test]
+    fn set_installed_skins_excludes_delete_pending_and_resets_stale_ids() {
+        let mut state = AppState::default();
+        let s1 = make_skin("1", "Active", false, &["cursor.png"]);
+        let mut s2 = make_skin("2", "Deleted", false, &["cursor.png"]);
+        s2.delete_pending = true;
+        let s3 = make_skin("3", "Donor", false, &["cursor.png"]);
+
+        state.set_installed_skins(vec![s1.clone(), s2, s3]);
+        assert_eq!(state.installed_skins.len(), 2);
+        assert!(!state.installed_skins.iter().any(|s| s.id == "2"));
+
+        state.set_slot_source(ComponentSlot::Cursor, SlotSource::Donor("3".to_string()));
+        // Reload with only s1 -> donor "3" must reset back to Base
+        state.set_installed_skins(vec![s1]);
+        assert_eq!(
+            state.slot_sources.get(&ComponentSlot::Cursor),
+            Some(&SlotSource::Base)
+        );
+
+        // Reload with empty list -> base must clear
+        state.set_installed_skins(vec![]);
+        assert_eq!(state.selected_base_skin_id, None);
+    }
+
+    #[test]
+    fn switching_to_skin_without_ini_resets_extended_ini_and_combo_colours() {
+        let mut state = AppState::default();
+        let s1 = make_skin("1", "SkinA", false, &["cursor.png"]);
+        let s2 = make_skin("2", "SkinB", false, &["cursor.png"]);
+        state.set_installed_skins(vec![s1, s2]);
+
+        state.extended_ini.set_cursor_rotate(Some(false));
+        state.combo_colours = vec![(1, 2, 3)];
+
+        state.select_base_skin("2");
+        assert_eq!(state.extended_ini.cursor_rotate(), None);
+        assert_eq!(state.combo_colours, default_combo_colours());
     }
 }

@@ -369,8 +369,8 @@ impl ComponentSlot {
             Self::Hit100 => "Hit 100",
             Self::Hit50 => "Hit 50",
             Self::Hit0 => "Hit Miss (0)",
-            Self::Hit300g => "Hit 300g (Katu)",
-            Self::Hit300k => "Hit 300k (Geki)",
+            Self::Hit300g => "Hit 300g (Geki)",
+            Self::Hit300k => "Hit 300k (Katu)",
             Self::ComboNumbers => "Combo Numbers (0–9)",
             Self::SliderBall => "Slider Ball",
             Self::SliderFollowCircle => "Slider Follow Circle",
@@ -539,12 +539,19 @@ impl ComponentSlot {
     /// Checks whether a classified component info matches this slot.
     pub fn matches(&self, info: &ComponentInfo) -> bool {
         let lower = info.filename.to_ascii_lowercase();
-        let (_, ext) = split_extension(&lower);
+        let basename = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+        if *self == Self::HudLayout {
+            return basename == "skin.json";
+        }
+
+        let (_, ext) = split_extension(basename);
         let is_audio_file = AUDIO_EXTENSIONS.contains(&ext);
         if self.is_audio() && !is_audio_file {
             return false;
         }
-        if !self.is_audio() && *self != Self::HudLayout && is_audio_file {
+        if !self.is_audio()
+            && (is_audio_file || matches!(ext, "ini" | "txt" | "json" | "md" | "osk" | "zip"))
+        {
             return false;
         }
 
@@ -579,12 +586,16 @@ impl ComponentSlot {
             Self::ScorebarBg => k == "scorebar-bg",
             Self::ScorebarColour => k == "scorebar-colour",
             Self::ScorebarKi => {
-                k == "scorebar-ki" || k == "scorebar-kiddo" || k == "ki" || k == "scorebar-marker"
+                k == "scorebar-ki"
+                    || k == "scorebar-kiddo"
+                    || k == "scorebar-kidanger"
+                    || k == "ki"
+                    || k == "scorebar-marker"
             }
             Self::ScoreNumbers => k.starts_with("score-"),
             Self::InputOverlayBackground => k == "inputoverlay-background",
             Self::InputOverlayKey => k == "inputoverlay-key",
-            Self::HudLayout => k == "skin",
+            Self::HudLayout => unreachable!(),
             Self::MenuBackground => k == "menu-background",
             Self::SongSelectTop => k == "songselect-top",
             Self::SelectionMode => k == "selection-mode",
@@ -717,6 +728,7 @@ const HUD_BASES: &[&str] = &[
     "scorebar-marker",
     "scorebar-ki",
     "scorebar-kiddo",
+    "scorebar-kidanger",
     "ki",
     "inputoverlay-background",
     "inputoverlay-key",
@@ -748,7 +760,7 @@ const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "ogg"];
 
 pub fn classify(filename: &str) -> ComponentInfo {
     let lower = filename.to_ascii_lowercase();
-    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    let basename = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
 
     if basename == "skin.json" {
         return ComponentInfo {
@@ -842,14 +854,23 @@ pub fn classify(filename: &str) -> ComponentInfo {
 
     // Strip sampleset prefix for audio files (e.g. normal-hitnormal2.wav -> hitnormal).
     let mut without_sampleset = stem;
-    for &prefix in AUDIO_SAMPLESET_PREFIXES {
-        if let Some(rest) = stem.strip_prefix(prefix) {
-            without_sampleset = rest;
-            break;
+    if is_audio_ext {
+        for &prefix in AUDIO_SAMPLESET_PREFIXES {
+            if let Some(rest) = stem.strip_prefix(prefix) {
+                without_sampleset = rest;
+                break;
+            }
         }
     }
 
     let base_without_variation = strip_trailing_digits(without_sampleset);
+    // Animated osu! sprites frequently use `-0`, `-1`, ... suffixes (e.g. `scorebar-colour-0.png`,
+    // `sliderfollowcircle-0.png`, `menu-back-0.png`), leaving a trailing hyphen after digit stripping.
+    let sprite_base = if !is_audio_ext && base_without_variation.len() < without_sampleset.len() {
+        base_without_variation.trim_end_matches('-')
+    } else {
+        base_without_variation
+    };
 
     if is_audio_ext && AUDIO_BASES.contains(&base_without_variation) {
         return ComponentInfo {
@@ -860,37 +881,36 @@ pub fn classify(filename: &str) -> ComponentInfo {
     }
 
     if !is_audio_ext
-        && (CURSOR_BASES.contains(&base_without_variation)
-            || CURSOR_BASES.contains(&without_sampleset))
+        && (CURSOR_BASES.contains(&sprite_base) || CURSOR_BASES.contains(&without_sampleset))
     {
         return ComponentInfo {
             filename: filename.to_string(),
             category: ComponentCategory::Cursor,
-            component_key: base_without_variation.to_string(),
+            component_key: sprite_base.to_string(),
         };
     }
 
-    if !is_audio_ext && GAMEPLAY_BASES.contains(&base_without_variation) {
+    if !is_audio_ext && GAMEPLAY_BASES.contains(&sprite_base) {
         return ComponentInfo {
             filename: filename.to_string(),
             category: ComponentCategory::Gameplay,
-            component_key: base_without_variation.to_string(),
+            component_key: sprite_base.to_string(),
         };
     }
 
-    if !is_audio_ext && HUD_BASES.contains(&base_without_variation) {
+    if !is_audio_ext && HUD_BASES.contains(&sprite_base) {
         return ComponentInfo {
             filename: filename.to_string(),
             category: ComponentCategory::Hud,
-            component_key: base_without_variation.to_string(),
+            component_key: sprite_base.to_string(),
         };
     }
 
-    if !is_audio_ext && INTERFACE_BASES.contains(&base_without_variation) {
+    if !is_audio_ext && INTERFACE_BASES.contains(&sprite_base) {
         return ComponentInfo {
             filename: filename.to_string(),
             category: ComponentCategory::Interface,
-            component_key: base_without_variation.to_string(),
+            component_key: sprite_base.to_string(),
         };
     }
 
@@ -1220,5 +1240,32 @@ mod tests {
             ComponentSlot::SelectionMods.subgroup(),
             ComponentSubgroup::ModIcons
         );
+    }
+
+    #[test]
+    fn handles_windows_backslashes_animated_frames_hud_layout_and_geki_katu() {
+        // Backslash paths (Windows)
+        assert!(ComponentSlot::ComboNumbers.matches_filename(r"Combo\default-1@2x.png"));
+        assert!(ComponentSlot::Hitnormal.matches_filename(r"sounds\normal-hitnormal.wav"));
+
+        // Animated frame suffixes with hyphens
+        assert!(ComponentSlot::ScorebarColour.matches_filename("scorebar-colour-0.png"));
+        assert!(ComponentSlot::ScorebarColour.matches_filename("scorebar-colour-12@2x.png"));
+        assert!(ComponentSlot::SliderFollowCircle.matches_filename("sliderfollowcircle-0.png"));
+        assert!(ComponentSlot::ScorebarKi.matches_filename("scorebar-kidanger.png"));
+        assert!(ComponentSlot::ScorebarKi.matches_filename("scorebar-kidanger2@2x.png"));
+
+        // HudLayout must ONLY match skin.json, never skin.ini / skin.png / skin.wav
+        assert!(ComponentSlot::HudLayout.matches_filename("skin.json"));
+        assert!(!ComponentSlot::HudLayout.matches_filename("skin.ini"));
+        assert!(!ComponentSlot::HudLayout.matches_filename("skin.png"));
+        assert!(!ComponentSlot::HudLayout.matches_filename("skin.wav"));
+
+        // Non-image text files must not match image slots
+        assert!(!ComponentSlot::PauseOverlay.matches_filename("pause-readme.txt"));
+
+        // Geki / Katu labels
+        assert!(ComponentSlot::Hit300g.display_name().contains("Geki"));
+        assert!(ComponentSlot::Hit300k.display_name().contains("Katu"));
     }
 }

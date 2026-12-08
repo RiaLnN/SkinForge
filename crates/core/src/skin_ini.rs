@@ -20,7 +20,11 @@ impl IniSection {
 
     pub fn set(&mut self, key: impl Into<String>, value: impl Into<String>) {
         let key_str = key.into();
-        let val_str = value.into();
+        let val_str: String = value
+            .into()
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .collect();
         if let Some((_, v)) = self
             .entries
             .iter_mut()
@@ -54,7 +58,7 @@ impl SkinIni {
 
     pub fn parse(text: &str) -> Self {
         let mut sections: Vec<IniSection> = Vec::new();
-        let mut current: Option<IniSection> = None;
+        let mut current_idx: Option<usize> = None;
 
         for raw_line in text.lines() {
             // Strip UTF-8 BOM on the first line if present.
@@ -65,29 +69,39 @@ impl SkinIni {
             }
 
             if line.starts_with('[') && line.ends_with(']') {
-                if let Some(section) = current.take() {
-                    sections.push(section);
+                let sec_name = line[1..line.len() - 1].trim().to_string();
+                let is_singleton = sec_name.eq_ignore_ascii_case("General")
+                    || sec_name.eq_ignore_ascii_case("Colours")
+                    || sec_name.eq_ignore_ascii_case("Fonts");
+
+                if is_singleton {
+                    if let Some(existing_idx) = sections
+                        .iter()
+                        .position(|s| s.name.eq_ignore_ascii_case(&sec_name))
+                    {
+                        current_idx = Some(existing_idx);
+                        continue;
+                    }
                 }
-                current = Some(IniSection {
-                    name: line[1..line.len() - 1].trim().to_string(),
+
+                sections.push(IniSection {
+                    name: sec_name,
                     entries: Vec::new(),
                 });
+                current_idx = Some(sections.len() - 1);
                 continue;
             }
 
             // skin.ini uses "Key: Value" pairs (split on the first ':' and trim both sides).
             if let Some(colon_pos) = line.find(':') {
                 let key = line[..colon_pos].trim().to_string();
-                let value = line[colon_pos + 1..].trim().to_string();
-                if let Some(section) = current.as_mut() {
-                    section.entries.push((key, value));
+                let raw_val = line[colon_pos + 1..].trim();
+                let value = strip_inline_comment(raw_val).to_string();
+                if let Some(idx) = current_idx {
+                    sections[idx].set(key, value);
                 }
                 // Key-value lines outside of any section are ignored safely.
             }
-        }
-
-        if let Some(section) = current.take() {
-            sections.push(section);
         }
 
         Self { sections }
@@ -152,11 +166,13 @@ impl SkinIni {
     }
 
     fn bool_key(&self, section: &str, key: &str) -> Option<bool> {
-        let val = self.section(section)?.get(key)?;
-        match val.trim() {
-            "1" | "true" | "True" => Some(true),
-            "0" | "false" | "False" => Some(false),
-            _ => None,
+        let val = self.section(section)?.get(key)?.trim();
+        if val == "1" || val.eq_ignore_ascii_case("true") {
+            Some(true)
+        } else if val == "0" || val.eq_ignore_ascii_case("false") {
+            Some(false)
+        } else {
+            None
         }
     }
 
@@ -415,8 +431,25 @@ impl std::fmt::Display for SkinIni {
     }
 }
 
+/// Strips trailing `// ...` inline comments while preserving URLs like `https://...`.
+fn strip_inline_comment(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let preceded_by_colon = i > 0 && bytes[i - 1] == b':';
+            if !preceded_by_colon {
+                return value[..i].trim_end();
+            }
+        }
+        i += 1;
+    }
+    value.trim_end()
+}
+
 fn parse_rgb(value: &str) -> Option<(u8, u8, u8)> {
-    let mut parts = value.split(',').map(|p| p.trim());
+    let clean = strip_inline_comment(value);
+    let mut parts = clean.split(',').map(|p| p.trim());
     let r: u8 = parts.next()?.parse().ok()?;
     let g: u8 = parts.next()?.parse().ok()?;
     let b: u8 = parts.next()?.parse().ok()?;
@@ -570,5 +603,48 @@ HitCircleOverlayAboveNumber: 0
         assert_eq!(reparsed.hit_circle_overlay_above_number(), Some(true));
         assert_eq!(reparsed.hit_circle_overlap(), Some(3));
         assert_eq!(reparsed.score_overlap(), Some(2));
+    }
+
+    #[test]
+    fn parses_inline_comments_urls_and_duplicate_sections() {
+        let text = r#"
+[General]
+Name: Commented Skin // inline comment
+Author: https://osu.ppy.sh/users/123
+CursorExpand: TRUE // expand on click
+
+[Colours]
+Combo1: 255, 100, 50 // orange
+
+[Mania]
+Keys: 4
+
+[Mania]
+Keys: 7
+
+[Colours]
+Combo2: 10, 20, 30 // blue
+SliderBorder: 255,255,255 // white
+
+[Fonts]
+HitCircleOverlap: -3 // tight
+"#;
+        let ini = SkinIni::parse(text);
+        assert_eq!(ini.skin_name(), Some("Commented Skin"));
+        assert_eq!(ini.skin_author(), Some("https://osu.ppy.sh/users/123"));
+        assert_eq!(ini.cursor_expand(), Some(true));
+        assert_eq!(
+            ini.combo_colours(),
+            vec![(1, (255, 100, 50)), (2, (10, 20, 30))]
+        );
+        assert_eq!(ini.slider_border(), Some((255, 255, 255)));
+        assert_eq!(ini.hit_circle_overlap(), Some(-3));
+        // Multiple [Mania] sections must remain separate
+        let mania_count = ini
+            .sections
+            .iter()
+            .filter(|s| s.name.eq_ignore_ascii_case("Mania"))
+            .count();
+        assert_eq!(mania_count, 2);
     }
 }

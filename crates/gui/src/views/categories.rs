@@ -426,7 +426,8 @@ fn render_slot_row(
                         );
                     }
 
-                    if thumb_resp.clicked() || thumb_resp.hovered() {
+                    if thumb_resp.clicked() || (!state.show_texture_viewer && thumb_resp.hovered())
+                    {
                         state.inspected_slot = slot;
                     }
                     thumb_resp.on_hover_text(format!(
@@ -466,7 +467,8 @@ fn render_slot_row(
                 );
                 if !slot.is_audio()
                     && slot != ComponentSlot::HudLayout
-                    && (label_resp.response.clicked() || label_resp.response.hovered())
+                    && (label_resp.response.clicked()
+                        || (!state.show_texture_viewer && label_resp.response.hovered()))
                 {
                     state.inspected_slot = slot;
                 }
@@ -603,6 +605,7 @@ fn render_slot_row(
         });
 
     if let Some(path) = new_custom_file {
+        textures.invalidate_path(&path);
         state.set_slot_custom_file(slot, path);
     }
 

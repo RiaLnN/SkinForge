@@ -10,9 +10,9 @@ use crate::views::{categories, preview, sidebar};
 use crate::worker::{sanitize_skin_filename, ExportOskTask, WorkerTask};
 
 pub enum AppEvent {
-    LazerInstallationFound(LazerInstallation),
-    StableInstallationFound(StableInstallation),
-    SkinsLoaded(Result<Vec<Skin>, String>),
+    LazerInstallationUpdated(Option<LazerInstallation>),
+    StableInstallationUpdated(Option<StableInstallation>),
+    SkinsLoaded(Result<(Vec<Skin>, Option<String>), String>),
     MixCompleted(Result<String, String>),
 }
 
@@ -98,7 +98,10 @@ impl MixerApp {
         apply_osu_pink_theme(&cc.egui_ctx);
 
         Self {
-            state: AppState::default(),
+            state: AppState {
+                is_working: true,
+                ..AppState::default()
+            },
             textures: TextureCache::new(),
             audio: AudioPlayer::new(),
             worker_tx,
@@ -107,7 +110,7 @@ impl MixerApp {
     }
 
     fn dispatch_export_osk(&mut self) {
-        let Some(plan) = self.state.build_mix_plan(None) else {
+        let Some(plan) = self.state.build_mix_plan() else {
             return;
         };
 
@@ -132,8 +135,13 @@ impl MixerApp {
         }
 
         if let Some(mut output_path) = dialog.save_file() {
-            if output_path.extension().is_none() {
-                output_path.set_extension("osk");
+            let has_osk_ext = output_path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("osk"));
+            if !has_osk_ext {
+                let mut os = output_path.into_os_string();
+                os.push(".osk");
+                output_path = std::path::PathBuf::from(os);
             }
             self.state.is_working = true;
             self.state.status_message = None;
@@ -157,19 +165,31 @@ impl eframe::App for MixerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                AppEvent::LazerInstallationFound(inst) => {
+                AppEvent::LazerInstallationUpdated(Some(inst)) => {
                     self.state.lazer_root = Some(inst.root);
                     self.state.files_dir = Some(inst.files_dir);
                     self.state.client_realm_path = Some(inst.client_realm);
                 }
-                AppEvent::StableInstallationFound(inst) => {
+                AppEvent::LazerInstallationUpdated(None) => {
+                    self.state.lazer_root = None;
+                    self.state.files_dir = None;
+                    self.state.client_realm_path = None;
+                }
+                AppEvent::StableInstallationUpdated(Some(inst)) => {
                     self.state.stable_root = Some(inst.root);
                 }
-                AppEvent::SkinsLoaded(Ok(skins)) => {
+                AppEvent::StableInstallationUpdated(None) => {
+                    self.state.stable_root = None;
+                }
+                AppEvent::SkinsLoaded(Ok((skins, warning))) => {
+                    self.textures.clear();
                     self.state.set_installed_skins(skins);
+                    self.state.status_message = warning.map(|w| (w, true));
                     self.state.is_working = false;
                 }
                 AppEvent::SkinsLoaded(Err(err)) => {
+                    self.textures.clear();
+                    self.state.set_installed_skins(Vec::new());
                     self.state.status_message = Some((err, true));
                     self.state.is_working = false;
                 }
@@ -208,6 +228,8 @@ impl eframe::App for MixerApp {
                         .on_hover_text("Reload skins from osu!lazer and osu!stable")
                         .clicked()
                     {
+                        self.textures.clear();
+                        self.state.status_message = None;
                         self.state.is_working = true;
                         let _ = self.worker_tx.send(WorkerTask::LoadSkins {
                             custom_lazer_root: self.state.custom_lazer_root.clone(),

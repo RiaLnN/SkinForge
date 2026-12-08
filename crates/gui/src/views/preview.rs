@@ -156,8 +156,11 @@ pub fn render_preview(
 
     match action {
         PreviewAction::PlayHitSound(slot) => {
-            let path = resolve_slot_file_path(state, slot);
-            audio.play_slot(slot, path.as_deref());
+            let is_disabled = matches!(state.slot_sources.get(&slot), Some(SlotSource::None));
+            if !is_disabled {
+                let path = resolve_slot_file_path(state, slot);
+                audio.play_slot(slot, path.as_deref());
+            }
             PreviewAction::None
         }
         other => other,
@@ -258,38 +261,56 @@ fn render_playfield_canvas(
         painter.circle_filled(center, circle_radius, combo_tint);
     }
 
-    // 3. Hitcircle Overlay
-    if let Some(tex) = textures.get_or_load_slot(ui.ctx(), state, ComponentSlot::HitcircleOverlay) {
-        painter.image(
-            tex.id(),
-            Rect::from_center_size(center, vec2(circle_radius * 2.0, circle_radius * 2.0)),
-            uv,
-            Color32::WHITE,
-        );
-    } else {
-        painter.circle_stroke(
-            center,
-            circle_radius,
-            egui::Stroke::new(3.0_f32, Color32::WHITE),
-        );
-    }
+    // 3 & 4. Hitcircle Overlay & Combo number "1" (respecting HitCircleOverlayAboveNumber)
+    let overlay_above_number = state
+        .extended_ini
+        .hit_circle_overlay_above_number()
+        .unwrap_or(true);
 
-    // 4. Combo number "1" inside Hitcircle
-    if let Some(tex) = textures.get_or_load_slot(ui.ctx(), state, ComponentSlot::ComboNumbers) {
-        painter.image(
-            tex.id(),
-            Rect::from_center_size(center, vec2(22.0, 32.0)),
-            uv,
-            Color32::WHITE,
-        );
+    let draw_overlay = |textures: &mut TextureCache| {
+        if let Some(tex) =
+            textures.get_or_load_slot(ui.ctx(), state, ComponentSlot::HitcircleOverlay)
+        {
+            painter.image(
+                tex.id(),
+                Rect::from_center_size(center, vec2(circle_radius * 2.0, circle_radius * 2.0)),
+                uv,
+                Color32::WHITE,
+            );
+        } else {
+            painter.circle_stroke(
+                center,
+                circle_radius,
+                egui::Stroke::new(3.0_f32, Color32::WHITE),
+            );
+        }
+    };
+
+    let draw_combo_number = |textures: &mut TextureCache| {
+        if let Some(tex) = textures.get_or_load_slot(ui.ctx(), state, ComponentSlot::ComboNumbers) {
+            painter.image(
+                tex.id(),
+                Rect::from_center_size(center, vec2(22.0, 32.0)),
+                uv,
+                Color32::WHITE,
+            );
+        } else {
+            painter.text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                "1",
+                egui::FontId::proportional(26.0),
+                Color32::WHITE,
+            );
+        }
+    };
+
+    if overlay_above_number {
+        draw_combo_number(textures);
+        draw_overlay(textures);
     } else {
-        painter.text(
-            center,
-            egui::Align2::CENTER_CENTER,
-            "1",
-            egui::FontId::proportional(26.0),
-            Color32::WHITE,
-        );
+        draw_overlay(textures);
+        draw_combo_number(textures);
     }
 
     // 4b. Natural Hit Judgement Sprite Animation (300 / 100 / 50 / Miss) on Hit
@@ -650,6 +671,7 @@ fn render_texture_viewer_window(
     );
 
     egui::Window::new(title)
+        .id(egui::Id::new("texture_viewer_window"))
         .open(&mut is_open)
         .default_size(vec2(520.0, 480.0))
         .min_size(vec2(340.0, 300.0))
@@ -764,26 +786,46 @@ fn render_texture_viewer_window(
                         if ui.is_rect_visible(rect) {
                             let painter = ui.painter();
 
-                            // Checkerboard transparency background
-                            let check = 16.0;
-                            let color_a = Color32::from_rgb(25, 17, 33);
-                            let color_b = Color32::from_rgb(33, 23, 43);
-                            let cols = (rect.width() / check).ceil() as usize;
-                            let rows = (rect.height() / check).ceil() as usize;
-                            for r in 0..rows {
-                                for c in 0..cols {
-                                    let col = if (r + c) % 2 == 0 { color_a } else { color_b };
-                                    let cell_rect = Rect::from_min_max(
-                                        pos2(
-                                            rect.min.x + c as f32 * check,
-                                            rect.min.y + r as f32 * check,
-                                        ),
-                                        pos2(
-                                            (rect.min.x + (c + 1) as f32 * check).min(rect.max.x),
-                                            (rect.min.y + (r + 1) as f32 * check).min(rect.max.y),
-                                        ),
-                                    );
-                                    painter.rect_filled(cell_rect, 0.0, col);
+                            // Checkerboard transparency background clipped to the visible viewport
+                            let visible = rect.intersect(ui.clip_rect());
+                            if visible.is_positive() {
+                                let mut check: f32 = 16.0;
+                                let est_cells = (visible.width() / check).ceil()
+                                    * (visible.height() / check).ceil();
+                                if est_cells > 2000.0 {
+                                    check *= (est_cells / 2000.0).sqrt().ceil();
+                                }
+                                let color_a = Color32::from_rgb(25, 17, 33);
+                                let color_b = Color32::from_rgb(33, 23, 43);
+                                let c_start =
+                                    ((visible.min.x - rect.min.x) / check).floor().max(0.0)
+                                        as usize;
+                                let c_end =
+                                    ((visible.max.x - rect.min.x) / check).ceil().max(0.0) as usize;
+                                let r_start =
+                                    ((visible.min.y - rect.min.y) / check).floor().max(0.0)
+                                        as usize;
+                                let r_end =
+                                    ((visible.max.y - rect.min.y) / check).ceil().max(0.0) as usize;
+                                for r in r_start..r_end {
+                                    for c in c_start..c_end {
+                                        let col = if (r + c) % 2 == 0 { color_a } else { color_b };
+                                        let cell_rect = Rect::from_min_max(
+                                            pos2(
+                                                (rect.min.x + c as f32 * check).max(visible.min.x),
+                                                (rect.min.y + r as f32 * check).max(visible.min.y),
+                                            ),
+                                            pos2(
+                                                (rect.min.x + (c + 1) as f32 * check)
+                                                    .min(visible.max.x),
+                                                (rect.min.y + (r + 1) as f32 * check)
+                                                    .min(visible.max.y),
+                                            ),
+                                        );
+                                        if cell_rect.is_positive() {
+                                            painter.rect_filled(cell_rect, 0.0, col);
+                                        }
+                                    }
                                 }
                             }
 

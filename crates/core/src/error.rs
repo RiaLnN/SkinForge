@@ -9,9 +9,6 @@ pub enum CoreError {
     #[error("client.realm not found in osu!lazer directory: {0}")]
     RealmDatabaseMissing(PathBuf),
 
-    #[error("running osu! process detected (pid={pid}, name='{name}') — database operations are prohibited while game is running")]
-    GameIsRunning { pid: u32, name: String },
-
     #[error("I/O error accessing '{path}': {source}")]
     Io {
         path: PathBuf,
@@ -19,8 +16,8 @@ pub enum CoreError {
         source: std::io::Error,
     },
 
-    #[error("failed to create database backup: {0}")]
-    BackupFailed(String),
+    #[error("skin mixing error: {0}")]
+    MixFailed(String),
 
     #[error("realm-bridge binary not found at: {0}")]
     BridgeBinaryMissing(PathBuf),
@@ -34,8 +31,8 @@ pub enum CoreError {
     #[error("failed to spawn realm-bridge process: {0}")]
     BridgeSpawnFailed(std::io::Error),
 
-    #[error("realm-bridge exited without output in stdout")]
-    BridgeNoOutput,
+    #[error("realm-bridge exited without output in stdout{details}")]
+    BridgeNoOutput { details: String },
 
     #[error("ZIP packaging error: {0}")]
     Zip(#[from] zip::result::ZipError),

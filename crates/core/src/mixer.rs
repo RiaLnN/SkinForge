@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::bridge::{PatchOperation, Skin};
+use crate::bridge::Skin;
 use crate::categorize::{self, ComponentCategory, ComponentInfo, ComponentSlot};
 use crate::error::{CoreError, CoreResult};
 use crate::skin_ini::SkinIni;
-use crate::storage;
 
 /// Donor skin loaded from a directory: parsed `skin.ini` and categorized components.
 #[derive(Debug, Clone)]
@@ -41,7 +40,7 @@ impl DonorSkin {
 /// Loads a donor skin from a directory: locates `skin.ini`, parses it, and scans all components.
 pub fn load_donor(extracted_root: &Path) -> CoreResult<DonorSkin> {
     let ini_path = find_skin_ini(extracted_root).ok_or_else(|| {
-        CoreError::BackupFailed(format!(
+        CoreError::MixFailed(format!(
             "skin.ini not found in '{}'",
             extracted_root.display()
         ))
@@ -83,7 +82,7 @@ fn scan_components(effective_root: &Path, ini_path: &Path) -> CoreResult<Vec<Com
 
     for entry in walkdir::WalkDir::new(effective_root).min_depth(1) {
         let entry = entry
-            .map_err(|e| CoreError::BackupFailed(format!("failed to walk donor directory: {e}")))?;
+            .map_err(|e| CoreError::MixFailed(format!("failed to walk donor directory: {e}")))?;
         if !entry.file_type().is_file() {
             continue;
         }
@@ -107,55 +106,6 @@ fn scan_components(effective_root: &Path, ini_path: &Path) -> CoreResult<Vec<Com
     Ok(components)
 }
 
-/// A selected replacement: source file on disk mapping to a target skin filename.
-#[derive(Debug, Clone)]
-pub struct ReplacementSelection {
-    pub target_filename: String,
-    pub source_path: PathBuf,
-}
-
-/// Mix plan: base skin ID, new metadata, and replacements.
-#[derive(Debug, Clone)]
-pub struct MixPlan {
-    pub base_skin_id: String,
-    pub new_skin_name: String,
-    pub new_skin_creator: String,
-    pub replacements: Vec<ReplacementSelection>,
-}
-
-/// Generated patch for Realm bridge: new skin ID and patch operations.
-pub struct GeneratedPatch {
-    pub new_skin_id: String,
-    pub operations: Vec<PatchOperation>,
-}
-
-/// Hashes and stores each replacement file into `files_dir`, then generates patch operations:
-/// `duplicate_skin` + `add_file` for each replacement.
-pub fn build_patch(files_dir: &Path, plan: &MixPlan) -> CoreResult<GeneratedPatch> {
-    let new_skin_id = uuid::Uuid::new_v4().to_string();
-
-    let mut operations = vec![PatchOperation::duplicate_skin(
-        plan.base_skin_id.clone(),
-        new_skin_id.clone(),
-        plan.new_skin_name.clone(),
-        plan.new_skin_creator.clone(),
-    )];
-
-    for replacement in &plan.replacements {
-        let stored = storage::store_resource(files_dir, &replacement.source_path)?;
-        operations.push(PatchOperation::add_file(
-            new_skin_id.clone(),
-            replacement.target_filename.clone(),
-            stored.hash,
-        ));
-    }
-
-    Ok(GeneratedPatch {
-        new_skin_id,
-        operations,
-    })
-}
-
 /// Source of a component for a slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlotSource {
@@ -176,216 +126,48 @@ pub struct SlotAssignment {
     pub source: SlotSource,
 }
 
-/// Mix plan based on skin manifests from Realm (zero-copy asset mapping).
+/// Mix plan based on skin manifests for exporting a universal `.osk` skin package.
 #[derive(Debug, Clone)]
 pub struct ManifestMixPlan {
     pub base_skin_id: String,
     pub new_skin_name: String,
     pub new_skin_creator: String,
     pub slots: Vec<SlotAssignment>,
-    pub custom_skin_ini_hash: Option<String>,
+}
+
+fn normalize_zip_path(filename: &str) -> String {
+    filename.replace('\\', "/")
+}
+
+fn zip_key(filename: &str) -> String {
+    normalize_zip_path(filename).to_ascii_lowercase()
+}
+
+fn insert_file(map: &mut HashMap<String, (String, PathBuf)>, filename: String, disk_path: PathBuf) {
+    let normalized = normalize_zip_path(&filename);
+    let key = normalized.to_ascii_lowercase();
+    map.insert(key, (normalized, disk_path));
 }
 
 fn target_filename_for_custom_file(slot: ComponentSlot, source_path: &Path) -> String {
     let primary = slot.primary_filename();
-    if slot.is_audio() {
-        if let Some(ext) = source_path.extension().and_then(|e| e.to_str()) {
-            let lower_ext = ext.to_ascii_lowercase();
-            if lower_ext == "wav" || lower_ext == "ogg" || lower_ext == "mp3" {
-                if let Some((stem, _)) = primary.rsplit_once('.') {
-                    return format!("{stem}.{lower_ext}");
-                }
+    if let Some(ext) = source_path.extension().and_then(|e| e.to_str()) {
+        let lower_ext = ext.to_ascii_lowercase();
+        let allowed = if slot.is_audio() {
+            matches!(lower_ext.as_str(), "wav" | "ogg" | "mp3")
+        } else if slot == ComponentSlot::HudLayout {
+            lower_ext == "json"
+        } else {
+            matches!(lower_ext.as_str(), "png" | "jpg" | "jpeg")
+        };
+
+        if allowed {
+            if let Some((stem, _)) = primary.rsplit_once('.') {
+                return format!("{stem}.{lower_ext}");
             }
         }
     }
     primary.to_string()
-}
-
-/// Resolves a zero-copy manifest mix plan into Realm patch operations:
-/// - `duplicate_skin`: clones base skin under a new ID
-/// - `add_file`: references existing hashes from donor skins (zero duplicate disk bytes)
-/// - `remove_file`: prunes orphaned @2x files or disabled components (None)
-/// - fallback: if donor lacks a component, preserves the base component
-pub fn resolve_manifest_mix(
-    installed_skins: &[Skin],
-    plan: &ManifestMixPlan,
-) -> CoreResult<GeneratedPatch> {
-    resolve_manifest_mix_with_storage(Path::new(""), installed_skins, plan)
-}
-
-/// Resolves a manifest mix plan into Realm patch operations, with access to `files_dir`
-/// for staging newly imported custom files.
-pub fn resolve_manifest_mix_with_storage(
-    files_dir: &Path,
-    installed_skins: &[Skin],
-    plan: &ManifestMixPlan,
-) -> CoreResult<GeneratedPatch> {
-    let base_skin = installed_skins
-        .iter()
-        .find(|s| s.id == plan.base_skin_id)
-        .ok_or_else(|| {
-            CoreError::BackupFailed(format!(
-                "Base skin with ID '{}' not found",
-                plan.base_skin_id
-            ))
-        })?;
-
-    let new_skin_id = uuid::Uuid::new_v4().to_string();
-
-    let mut operations = vec![PatchOperation::duplicate_skin(
-        base_skin.id.clone(),
-        new_skin_id.clone(),
-        plan.new_skin_name.clone(),
-        plan.new_skin_creator.clone(),
-    )];
-
-    for assignment in &plan.slots {
-        let slot = assignment.slot;
-
-        if slot == ComponentSlot::HudLayout {
-            match &assignment.source {
-                SlotSource::Base => {}
-                SlotSource::None => {
-                    if let Some(base_hud) = base_skin
-                        .files
-                        .iter()
-                        .find(|f| f.filename.eq_ignore_ascii_case("skin.json"))
-                    {
-                        operations.push(PatchOperation::remove_file(
-                            new_skin_id.clone(),
-                            base_hud.filename.clone(),
-                        ));
-                    }
-                }
-                SlotSource::Donor(donor_id) => {
-                    if let Some(donor_skin) = installed_skins.iter().find(|s| &s.id == donor_id) {
-                        if let Some(donor_hud) = donor_skin
-                            .files
-                            .iter()
-                            .find(|f| f.filename.eq_ignore_ascii_case("skin.json"))
-                        {
-                            operations.push(PatchOperation::add_file(
-                                new_skin_id.clone(),
-                                "skin.json".to_string(),
-                                donor_hud.file_hash.clone(),
-                            ));
-                        } else if let Some(base_hud) = base_skin
-                            .files
-                            .iter()
-                            .find(|f| f.filename.eq_ignore_ascii_case("skin.json"))
-                        {
-                            operations.push(PatchOperation::remove_file(
-                                new_skin_id.clone(),
-                                base_hud.filename.clone(),
-                            ));
-                        }
-                    }
-                }
-                SlotSource::CustomFile(path) => {
-                    let stored = storage::store_resource(files_dir, path)?;
-                    operations.push(PatchOperation::add_file(
-                        new_skin_id.clone(),
-                        "skin.json".to_string(),
-                        stored.hash,
-                    ));
-                }
-            }
-            continue;
-        }
-
-        let base_files: Vec<_> = base_skin
-            .files
-            .iter()
-            .filter(|f| {
-                let info = categorize::classify(&f.filename);
-                slot.matches(&info)
-            })
-            .collect();
-
-        match &assignment.source {
-            SlotSource::Base => {}
-            SlotSource::None => {
-                for base_file in base_files {
-                    operations.push(PatchOperation::remove_file(
-                        new_skin_id.clone(),
-                        base_file.filename.clone(),
-                    ));
-                }
-            }
-            SlotSource::Donor(donor_id) => {
-                if let Some(donor_skin) = installed_skins.iter().find(|s| &s.id == donor_id) {
-                    let donor_files: Vec<_> = donor_skin
-                        .files
-                        .iter()
-                        .filter(|f| {
-                            let info = categorize::classify(&f.filename);
-                            slot.matches(&info)
-                        })
-                        .collect();
-
-                    if donor_files.is_empty() {
-                        // Fallback: donor doesn't have this component, preserve base
-                        continue;
-                    }
-
-                    for donor_file in &donor_files {
-                        operations.push(PatchOperation::add_file(
-                            new_skin_id.clone(),
-                            donor_file.filename.clone(),
-                            donor_file.file_hash.clone(),
-                        ));
-                    }
-
-                    // Prune orphaned base sprites (e.g. base had cursor@2x, donor only had 1x cursor):
-                    for base_file in base_files {
-                        if !donor_files
-                            .iter()
-                            .any(|df| df.filename.eq_ignore_ascii_case(&base_file.filename))
-                        {
-                            operations.push(PatchOperation::remove_file(
-                                new_skin_id.clone(),
-                                base_file.filename.clone(),
-                            ));
-                        }
-                    }
-                }
-            }
-            SlotSource::CustomFile(path) => {
-                let stored = storage::store_resource(files_dir, path)?;
-                let target_filename = target_filename_for_custom_file(slot, path);
-
-                operations.push(PatchOperation::add_file(
-                    new_skin_id.clone(),
-                    target_filename.clone(),
-                    stored.hash,
-                ));
-
-                // Prune any base files that belong to this slot but differ from target_filename
-                // (e.g. cursor@2x.png when importing cursor.png, or normal-hitnormal.wav when importing .ogg)
-                for base_file in base_files {
-                    if !base_file.filename.eq_ignore_ascii_case(&target_filename) {
-                        operations.push(PatchOperation::remove_file(
-                            new_skin_id.clone(),
-                            base_file.filename.clone(),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(ini_hash) = &plan.custom_skin_ini_hash {
-        operations.push(PatchOperation::add_file(
-            new_skin_id.clone(),
-            "skin.ini",
-            ini_hash.clone(),
-        ));
-    }
-
-    Ok(GeneratedPatch {
-        new_skin_id,
-        operations,
-    })
 }
 
 /// Exports the mixed skin as a standard `.osk` zip archive.
@@ -411,14 +193,14 @@ pub fn export_osk(
         .iter()
         .find(|s| s.id == plan.base_skin_id)
         .ok_or_else(|| {
-            CoreError::BackupFailed(format!(
+            CoreError::MixFailed(format!(
                 "Base skin with ID '{}' not found",
                 plan.base_skin_id
             ))
         })?;
 
-    // Map: target filename in zip -> source PathBuf on disk
-    let mut file_map: HashMap<String, PathBuf> = HashMap::new();
+    // Case-insensitive map: lowercase normalized zip path -> (zip filename, source PathBuf on disk)
+    let mut file_map: HashMap<String, (String, PathBuf)> = HashMap::new();
 
     // 1. Initialize with base skin files
     for file in &base_skin.files {
@@ -427,7 +209,7 @@ pub fn export_osk(
             continue;
         }
         if let Some(disk_path) = base_skin.resolve_file_path(files_dir, file) {
-            file_map.insert(file.filename.clone(), disk_path);
+            insert_file(&mut file_map, file.filename.clone(), disk_path);
         }
     }
 
@@ -439,7 +221,7 @@ pub fn export_osk(
             match &assignment.source {
                 SlotSource::Base => {}
                 SlotSource::None => {
-                    file_map.retain(|k, _| !k.eq_ignore_ascii_case("skin.json"));
+                    file_map.remove("skin.json");
                 }
                 SlotSource::Donor(donor_id) => {
                     if let Some(donor_skin) = installed_skins.iter().find(|s| &s.id == donor_id) {
@@ -451,15 +233,24 @@ pub fn export_osk(
                             if let Some(disk_path) =
                                 donor_skin.resolve_file_path(files_dir, donor_hud)
                             {
-                                file_map.insert("skin.json".to_string(), disk_path);
+                                file_map.remove("skin.json");
+                                insert_file(&mut file_map, "skin.json".to_string(), disk_path);
                             }
                         } else {
-                            file_map.retain(|k, _| !k.eq_ignore_ascii_case("skin.json"));
+                            file_map.remove("skin.json");
                         }
                     }
                 }
                 SlotSource::CustomFile(path) => {
-                    file_map.insert("skin.json".to_string(), path.clone());
+                    if !path.is_file() {
+                        return Err(CoreError::MixFailed(format!(
+                            "Custom file for '{}' not found: {}",
+                            slot.display_name(),
+                            path.display()
+                        )));
+                    }
+                    file_map.remove("skin.json");
+                    insert_file(&mut file_map, "skin.json".to_string(), path.clone());
                 }
             }
             continue;
@@ -468,7 +259,7 @@ pub fn export_osk(
         match &assignment.source {
             SlotSource::Base => {}
             SlotSource::None => {
-                file_map.retain(|filename, _| {
+                file_map.retain(|_, (filename, _)| {
                     let info = categorize::classify(filename);
                     !slot.matches(&info)
                 });
@@ -486,44 +277,105 @@ pub fn export_osk(
 
                     if !donor_files.is_empty() {
                         // Prune all current files for this slot first
-                        file_map.retain(|filename, _| {
+                        file_map.retain(|_, (filename, _)| {
                             let info = categorize::classify(filename);
                             !slot.matches(&info)
                         });
 
-                        for df in donor_files {
-                            if let Some(disk_path) = donor_skin.resolve_file_path(files_dir, df) {
-                                if slot == ComponentSlot::ComboNumbers {
+                        if slot == ComponentSlot::ComboNumbers {
+                            let donor_has_default = donor_files.iter().any(|df| {
+                                let base = df
+                                    .filename
+                                    .rsplit(['/', '\\'])
+                                    .next()
+                                    .unwrap_or(&df.filename)
+                                    .to_ascii_lowercase();
+                                base.starts_with("default-")
+                            });
+                            let donor_has_combo = donor_files.iter().any(|df| {
+                                let base = df
+                                    .filename
+                                    .rsplit(['/', '\\'])
+                                    .next()
+                                    .unwrap_or(&df.filename)
+                                    .to_ascii_lowercase();
+                                base.starts_with("combo-")
+                            });
+
+                            for df in donor_files {
+                                if let Some(disk_path) = donor_skin.resolve_file_path(files_dir, df)
+                                {
                                     let basename = df
                                         .filename
                                         .rsplit(['/', '\\'])
                                         .next()
                                         .unwrap_or(&df.filename);
                                     let lower_base = basename.to_ascii_lowercase();
-                                    if let Some(rest) = lower_base
-                                        .strip_prefix("combo-")
-                                        .or_else(|| lower_base.strip_prefix("default-"))
-                                    {
-                                        file_map
-                                            .insert(format!("default-{rest}"), disk_path.clone());
-                                        file_map.insert(format!("combo-{rest}"), disk_path.clone());
+                                    if let Some(rest) = lower_base.strip_prefix("default-") {
+                                        insert_file(
+                                            &mut file_map,
+                                            format!("default-{rest}"),
+                                            disk_path.clone(),
+                                        );
+                                        if !donor_has_combo {
+                                            insert_file(
+                                                &mut file_map,
+                                                format!("combo-{rest}"),
+                                                disk_path,
+                                            );
+                                        }
+                                    } else if let Some(rest) = lower_base.strip_prefix("combo-") {
+                                        insert_file(
+                                            &mut file_map,
+                                            format!("combo-{rest}"),
+                                            disk_path.clone(),
+                                        );
+                                        if !donor_has_default {
+                                            insert_file(
+                                                &mut file_map,
+                                                format!("default-{rest}"),
+                                                disk_path,
+                                            );
+                                        }
+                                    } else {
+                                        insert_file(&mut file_map, df.filename.clone(), disk_path);
                                     }
                                 }
-                                file_map.insert(df.filename.clone(), disk_path);
+                            }
+                        } else {
+                            for df in donor_files {
+                                if let Some(disk_path) = donor_skin.resolve_file_path(files_dir, df)
+                                {
+                                    insert_file(&mut file_map, df.filename.clone(), disk_path);
+                                }
                             }
                         }
                     }
                 }
             }
             SlotSource::CustomFile(path) => {
-                // Prune any current files for this slot
-                file_map.retain(|filename, _| {
+                if !path.is_file() {
+                    return Err(CoreError::MixFailed(format!(
+                        "Custom file for '{}' not found: {}",
+                        slot.display_name(),
+                        path.display()
+                    )));
+                }
+
+                // Prune existing base files for this slot.
+                // For PauseOverlay, preserve pause-continue/pause-retry/pause-back buttons and only
+                // replace pause-overlay itself.
+                file_map.retain(|_, (filename, _)| {
                     let info = categorize::classify(filename);
-                    !slot.matches(&info)
+                    if slot == ComponentSlot::PauseOverlay {
+                        info.component_key != "pause-overlay"
+                    } else {
+                        !slot.matches(&info)
+                    }
                 });
 
                 let target_filename = target_filename_for_custom_file(slot, path);
-                file_map.insert(target_filename, path.clone());
+                insert_file(&mut file_map, target_filename, path.clone());
             }
         }
     }
@@ -549,12 +401,15 @@ pub fn export_osk(
             .map_err(crate::error::io_err(output_osk_path))?;
     }
 
-    // Write all collected files
-    for (filename, disk_path) in file_map {
-        if filename.eq_ignore_ascii_case("skin.ini") && custom_skin_ini.is_some() {
-            continue;
-        }
+    // Sort deterministically by normalized lowercase key before writing entries
+    let mut entries: Vec<(String, PathBuf)> = file_map
+        .into_iter()
+        .filter(|(key, _)| !(key == "skin.ini" && custom_skin_ini.is_some()))
+        .map(|(_, pair)| pair)
+        .collect();
+    entries.sort_by_key(|a| zip_key(&a.0));
 
+    for (filename, disk_path) in entries {
         if disk_path.is_file() {
             zip.start_file(&filename, options)?;
             let mut file_content =
@@ -606,6 +461,7 @@ pub fn linux_path_to_wine_path(path: &Path) -> String {
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn find_osu_exe_in_dir(dir: &Path) -> Option<PathBuf> {
     for candidate in ["osu!.exe", "osu.exe"] {
         let p = dir.join(candidate);
@@ -626,6 +482,47 @@ fn find_osu_exe_in_dir(dir: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Opens a file with its associated Windows application via `ShellExecuteW` without invoking `cmd.exe`,
+/// preventing shell metacharacter parsing (`&`, `^`, `%`) or command injection.
+#[cfg(target_os = "windows")]
+fn windows_shell_open(path: &Path) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if res > 32 {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("ShellExecuteW failed with code {res}"),
+        ))
+    }
 }
 
 /// Opens an `.osk` skin file in the selected game version (`osu!lazer` or `osu!stable`,
@@ -658,22 +555,17 @@ fn launch_osk_in_lazer(osk_path: &Path) -> CoreResult<()> {
                 }
             }
         }
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &osk_path.to_string_lossy()])
-            .spawn()
-            .map_err(crate::error::io_err(osk_path))?;
+        windows_shell_open(osk_path).map_err(crate::error::io_err(osk_path))?;
     }
 
     #[cfg(target_os = "linux")]
     {
-        for bin in ["osu-lazer", "osu!"] {
-            if std::process::Command::new(bin)
-                .arg(osk_path)
-                .spawn()
-                .is_ok()
-            {
-                return Ok(());
-            }
+        if std::process::Command::new("osu-lazer")
+            .arg(osk_path)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
         }
 
         let flatpak_has_lazer = std::process::Command::new("flatpak")
@@ -690,6 +582,14 @@ fn launch_osk_in_lazer(osk_path: &Path) -> CoreResult<()> {
                 .arg("@@")
                 .spawn()
                 .is_ok()
+        {
+            return Ok(());
+        }
+
+        if std::process::Command::new("osu!")
+            .arg(osk_path)
+            .spawn()
+            .is_ok()
         {
             return Ok(());
         }
@@ -728,10 +628,7 @@ fn launch_osk_in_stable(osk_path: &Path, stable_root: Option<&Path>) -> CoreResu
                 return Ok(());
             }
         }
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &osk_path.to_string_lossy()])
-            .spawn()
-            .map_err(crate::error::io_err(osk_path))?;
+        windows_shell_open(osk_path).map_err(crate::error::io_err(osk_path))?;
     }
 
     #[cfg(target_os = "linux")]
@@ -790,6 +687,7 @@ pub fn launch_osk_file(osk_path: &Path) -> CoreResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage;
     use std::fs;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -797,6 +695,7 @@ mod tests {
             "skinforge-mixer-test-{name}-{}",
             std::process::id()
         ));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -861,37 +760,6 @@ mod tests {
         fs::remove_dir_all(&root).ok();
     }
 
-    #[test]
-    fn build_patch_generates_duplicate_plus_add_file_ops() {
-        let work_dir = temp_dir("patch");
-        let files_dir = work_dir.join("files");
-        let source_file = work_dir.join("cursor.png");
-        fs::write(&source_file, b"fake cursor bytes").unwrap();
-
-        let plan = MixPlan {
-            base_skin_id: "11111111-1111-1111-1111-111111111111".to_string(),
-            new_skin_name: "My Mix".to_string(),
-            new_skin_creator: "me".to_string(),
-            replacements: vec![ReplacementSelection {
-                target_filename: "cursor.png".to_string(),
-                source_path: source_file,
-            }],
-        };
-
-        let generated = build_patch(&files_dir, &plan).unwrap();
-        assert_eq!(generated.operations.len(), 2);
-        assert!(!generated.new_skin_id.is_empty());
-
-        let stored_files: Vec<_> = walkdir::WalkDir::new(&files_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-            .collect();
-        assert_eq!(stored_files.len(), 1);
-
-        fs::remove_dir_all(&work_dir).ok();
-    }
-
     fn make_test_skin(id: &str, name: &str, files: &[(&str, &str)]) -> Skin {
         Skin {
             id: id.to_string(),
@@ -911,242 +779,6 @@ mod tests {
             source: Default::default(),
             root_dir: None,
         }
-    }
-
-    #[test]
-    fn mix_plan_generates_zero_copy_references() {
-        let base = make_test_skin("base-id", "Base", &[("cursor.png", "base_hash")]);
-        let donor = make_test_skin("donor-id", "Donor", &[("cursor.png", "donor_hash")]);
-
-        let plan = ManifestMixPlan {
-            base_skin_id: "base-id".to_string(),
-            new_skin_name: "Mixed".to_string(),
-            new_skin_creator: "me".to_string(),
-            slots: vec![SlotAssignment {
-                slot: ComponentSlot::Cursor,
-                source: SlotSource::Donor("donor-id".to_string()),
-            }],
-            custom_skin_ini_hash: None,
-        };
-
-        let patch = resolve_manifest_mix(&[base, donor], &plan).unwrap();
-        assert_eq!(patch.operations.len(), 2);
-        assert_eq!(patch.operations[0].op, "duplicate_skin");
-        assert_eq!(patch.operations[1].op, "add_file");
-        assert_eq!(patch.operations[1].filename.as_deref(), Some("cursor.png"));
-        assert_eq!(patch.operations[1].file_hash.as_deref(), Some("donor_hash"));
-    }
-
-    #[test]
-    fn mix_plan_removes_orphaned_2x_sprites() {
-        let base = make_test_skin(
-            "base-id",
-            "Base",
-            &[("cursor.png", "base_1x"), ("cursor@2x.png", "base_2x")],
-        );
-        let donor = make_test_skin("donor-id", "Donor", &[("cursor.png", "donor_1x")]);
-
-        let plan = ManifestMixPlan {
-            base_skin_id: "base-id".to_string(),
-            new_skin_name: "Mixed".to_string(),
-            new_skin_creator: "me".to_string(),
-            slots: vec![SlotAssignment {
-                slot: ComponentSlot::Cursor,
-                source: SlotSource::Donor("donor-id".to_string()),
-            }],
-            custom_skin_ini_hash: None,
-        };
-
-        let patch = resolve_manifest_mix(&[base, donor], &plan).unwrap();
-        assert_eq!(patch.operations.len(), 3);
-        assert!(patch
-            .operations
-            .iter()
-            .any(|op| op.op == "add_file" && op.filename.as_deref() == Some("cursor.png")));
-        assert!(patch
-            .operations
-            .iter()
-            .any(|op| op.op == "remove_file" && op.filename.as_deref() == Some("cursor@2x.png")));
-    }
-
-    #[test]
-    fn mix_plan_handles_explicit_none() {
-        let base = make_test_skin("base-id", "Base", &[("cursormiddle.png", "mid_hash")]);
-
-        let plan = ManifestMixPlan {
-            base_skin_id: "base-id".to_string(),
-            new_skin_name: "Mixed".to_string(),
-            new_skin_creator: "me".to_string(),
-            slots: vec![SlotAssignment {
-                slot: ComponentSlot::CursorMiddle,
-                source: SlotSource::None,
-            }],
-            custom_skin_ini_hash: None,
-        };
-
-        let patch = resolve_manifest_mix(&[base], &plan).unwrap();
-        assert_eq!(patch.operations.len(), 2);
-        assert_eq!(patch.operations[1].op, "remove_file");
-        assert_eq!(
-            patch.operations[1].filename.as_deref(),
-            Some("cursormiddle.png")
-        );
-    }
-
-    #[test]
-    fn mix_plan_falls_back_when_donor_lacks_component() {
-        let base = make_test_skin(
-            "base-id",
-            "Base",
-            &[("approachcircle.png", "base_app_hash")],
-        );
-        let donor = make_test_skin("donor-id", "Donor", &[("cursor.png", "donor_cursor_hash")]);
-
-        let plan = ManifestMixPlan {
-            base_skin_id: "base-id".to_string(),
-            new_skin_name: "Mixed".to_string(),
-            new_skin_creator: "me".to_string(),
-            slots: vec![SlotAssignment {
-                slot: ComponentSlot::ApproachCircle,
-                source: SlotSource::Donor("donor-id".to_string()),
-            }],
-            custom_skin_ini_hash: None,
-        };
-
-        let patch = resolve_manifest_mix(&[base, donor], &plan).unwrap();
-        assert_eq!(patch.operations.len(), 1);
-        assert_eq!(patch.operations[0].op, "duplicate_skin");
-    }
-
-    #[test]
-    fn custom_file_import_stages_bytes_and_prunes_base_retina() {
-        let files_dir = temp_dir("custom-files");
-        let base_skin = make_test_skin(
-            "base-id",
-            "Base",
-            &[("cursor.png", "base1x"), ("cursor@2x.png", "base2x")],
-        );
-
-        let custom_file = files_dir.join("my_cursor.png");
-        std::fs::create_dir_all(&files_dir).unwrap();
-        std::fs::write(&custom_file, b"brand-new-custom-cursor-content").unwrap();
-
-        let plan = ManifestMixPlan {
-            base_skin_id: "base-id".to_string(),
-            new_skin_name: "Mixed".to_string(),
-            new_skin_creator: "me".to_string(),
-            slots: vec![SlotAssignment {
-                slot: ComponentSlot::Cursor,
-                source: SlotSource::CustomFile(custom_file),
-            }],
-            custom_skin_ini_hash: None,
-        };
-
-        let patch = resolve_manifest_mix_with_storage(&files_dir, &[base_skin], &plan).unwrap();
-
-        // Must add the custom file as cursor.png
-        assert!(patch
-            .operations
-            .iter()
-            .any(|op| { op.op == "add_file" && op.filename.as_deref() == Some("cursor.png") }));
-        // Must remove the base cursor@2x.png so it doesn't shadow custom 1x
-        assert!(patch.operations.iter().any(|op| {
-            op.op == "remove_file" && op.filename.as_deref() == Some("cursor@2x.png")
-        }));
-    }
-
-    #[test]
-    fn custom_audio_file_retains_extension_and_prunes_base_wav() {
-        let files_dir = temp_dir("custom-audio");
-        let base_skin = make_test_skin("base-id", "Base", &[("normal-hitnormal.wav", "base_wav")]);
-
-        let custom_file = files_dir.join("hit.ogg");
-        std::fs::create_dir_all(&files_dir).unwrap();
-        std::fs::write(&custom_file, b"custom-ogg-hitsound-bytes").unwrap();
-
-        let plan = ManifestMixPlan {
-            base_skin_id: "base-id".to_string(),
-            new_skin_name: "Mixed".to_string(),
-            new_skin_creator: "me".to_string(),
-            slots: vec![SlotAssignment {
-                slot: ComponentSlot::Hitnormal,
-                source: SlotSource::CustomFile(custom_file),
-            }],
-            custom_skin_ini_hash: None,
-        };
-
-        let patch = resolve_manifest_mix_with_storage(&files_dir, &[base_skin], &plan).unwrap();
-
-        // Must retain the .ogg extension: normal-hitnormal.ogg
-        assert!(patch.operations.iter().any(|op| {
-            op.op == "add_file" && op.filename.as_deref() == Some("normal-hitnormal.ogg")
-        }));
-        // Must prune base normal-hitnormal.wav
-        assert!(patch.operations.iter().any(|op| {
-            op.op == "remove_file" && op.filename.as_deref() == Some("normal-hitnormal.wav")
-        }));
-    }
-
-    #[test]
-    fn hud_layout_transfer_from_donor_and_default_removal() {
-        let base_with_hud = make_test_skin("base-id", "Base", &[("skin.json", "base_hud_hash")]);
-        let donor_with_hud =
-            make_test_skin("donor-id", "Donor", &[("skin.json", "donor_hud_hash")]);
-        let donor_no_hud = make_test_skin("donor-no-hud", "Donor No HUD", &[]);
-
-        // 1. Transfer from donor with skin.json
-        let plan_donor = ManifestMixPlan {
-            base_skin_id: "base-id".to_string(),
-            new_skin_name: "Mixed".to_string(),
-            new_skin_creator: "me".to_string(),
-            slots: vec![SlotAssignment {
-                slot: ComponentSlot::HudLayout,
-                source: SlotSource::Donor("donor-id".to_string()),
-            }],
-            custom_skin_ini_hash: None,
-        };
-        let patch =
-            resolve_manifest_mix(&[base_with_hud.clone(), donor_with_hud], &plan_donor).unwrap();
-        assert!(patch.operations.iter().any(|op| {
-            op.op == "add_file"
-                && op.filename.as_deref() == Some("skin.json")
-                && op.file_hash.as_deref() == Some("donor_hud_hash")
-        }));
-
-        // 2. Transfer from donor without skin.json should remove base skin.json
-        let plan_fallback = ManifestMixPlan {
-            base_skin_id: "base-id".to_string(),
-            new_skin_name: "Mixed".to_string(),
-            new_skin_creator: "me".to_string(),
-            slots: vec![SlotAssignment {
-                slot: ComponentSlot::HudLayout,
-                source: SlotSource::Donor("donor-no-hud".to_string()),
-            }],
-            custom_skin_ini_hash: None,
-        };
-        let patch2 =
-            resolve_manifest_mix(&[base_with_hud.clone(), donor_no_hud], &plan_fallback).unwrap();
-        assert!(patch2
-            .operations
-            .iter()
-            .any(|op| { op.op == "remove_file" && op.filename.as_deref() == Some("skin.json") }));
-
-        // 3. SlotSource::None should remove base skin.json
-        let plan_none = ManifestMixPlan {
-            base_skin_id: "base-id".to_string(),
-            new_skin_name: "Mixed".to_string(),
-            new_skin_creator: "me".to_string(),
-            slots: vec![SlotAssignment {
-                slot: ComponentSlot::HudLayout,
-                source: SlotSource::None,
-            }],
-            custom_skin_ini_hash: None,
-        };
-        let patch3 = resolve_manifest_mix(&[base_with_hud], &plan_none).unwrap();
-        assert!(patch3
-            .operations
-            .iter()
-            .any(|op| { op.op == "remove_file" && op.filename.as_deref() == Some("skin.json") }));
     }
 
     #[test]
@@ -1196,7 +828,6 @@ mod tests {
                     source: SlotSource::Base,
                 },
             ],
-            custom_skin_ini_hash: None,
         };
 
         let osk_path = root.join("ExportedSkin.osk");
@@ -1290,7 +921,6 @@ mod tests {
                 slot: ComponentSlot::Cursor,
                 source: SlotSource::Donor(donor_id),
             }],
-            custom_skin_ini_hash: None,
         };
 
         let osk_path = root.join("MixedStable.osk");
@@ -1355,7 +985,6 @@ mod tests {
                 slot: ComponentSlot::ComboNumbers,
                 source: SlotSource::Donor(donor_id),
             }],
-            custom_skin_ini_hash: None,
         };
 
         let osk_path = root.join("MixedCombo.osk");
@@ -1380,6 +1009,151 @@ mod tests {
         )
         .unwrap();
         assert_eq!(combo_bytes, b"donor-default-1");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn export_osk_does_not_clobber_separate_default_and_combo_digits() {
+        let root = temp_dir("export-osk-combo-separate");
+        let base_dir = root.join("Base");
+        let donor_dir = root.join("DonorBoth");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::create_dir_all(&donor_dir).unwrap();
+
+        fs::write(base_dir.join("hitcircle.png"), b"hc").unwrap();
+        fs::write(donor_dir.join("Default-1.png"), b"donor-hitcircle-digit-1").unwrap();
+        fs::write(donor_dir.join("combo-1.png"), b"donor-hud-combo-digit-1").unwrap();
+
+        let skins = crate::paths::scan_stable_skins(&root);
+        let base_id = skins.iter().find(|s| s.name == "Base").unwrap().id.clone();
+        let donor_id = skins
+            .iter()
+            .find(|s| s.name == "DonorBoth")
+            .unwrap()
+            .id
+            .clone();
+
+        let plan = ManifestMixPlan {
+            base_skin_id: base_id,
+            new_skin_name: "MixedBoth".to_string(),
+            new_skin_creator: "SkinForge".to_string(),
+            slots: vec![SlotAssignment {
+                slot: ComponentSlot::ComboNumbers,
+                source: SlotSource::Donor(donor_id),
+            }],
+        };
+
+        let osk_path = root.join("MixedBoth.osk");
+        export_osk(None, &skins, &plan, None, &osk_path).unwrap();
+
+        let file = fs::File::open(&osk_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+
+        // Must NOT contain duplicate Default-1.png + default-1.png
+        assert_eq!(archive.len(), 3); // hitcircle.png, default-1.png, combo-1.png
+
+        let mut def_bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut archive.by_name("default-1.png").unwrap(),
+            &mut def_bytes,
+        )
+        .unwrap();
+        assert_eq!(def_bytes, b"donor-hitcircle-digit-1");
+
+        let mut combo_bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut archive.by_name("combo-1.png").unwrap(),
+            &mut combo_bytes,
+        )
+        .unwrap();
+        assert_eq!(combo_bytes, b"donor-hud-combo-digit-1");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn export_osk_custom_pause_overlay_preserves_buttons_and_custom_image_keeps_ext() {
+        let root = temp_dir("export-osk-custom-pause");
+        let base_dir = root.join("BasePause");
+        fs::create_dir_all(&base_dir).unwrap();
+
+        fs::write(base_dir.join("pause-overlay.png"), b"old-overlay").unwrap();
+        fs::write(base_dir.join("pause-overlay@2x.png"), b"old-overlay-2x").unwrap();
+        fs::write(base_dir.join("pause-continue.png"), b"btn-continue").unwrap();
+        fs::write(base_dir.join("pause-retry.png"), b"btn-retry").unwrap();
+        fs::write(base_dir.join("Skin.json"), b"{\"old\":true}").unwrap();
+
+        let custom_overlay = root.join("my_pause.png");
+        fs::write(&custom_overlay, b"new-overlay").unwrap();
+        let custom_bg = root.join("my_bg.png");
+        fs::write(&custom_bg, b"new-png-bg").unwrap();
+        let custom_hud = root.join("new_hud.json");
+        fs::write(&custom_hud, b"{\"new\":true}").unwrap();
+
+        let skins = crate::paths::scan_stable_skins(&root);
+        let base_id = skins[0].id.clone();
+
+        let plan = ManifestMixPlan {
+            base_skin_id: base_id,
+            new_skin_name: "CustomPause".to_string(),
+            new_skin_creator: "SkinForge".to_string(),
+            slots: vec![
+                SlotAssignment {
+                    slot: ComponentSlot::PauseOverlay,
+                    source: SlotSource::CustomFile(custom_overlay),
+                },
+                SlotAssignment {
+                    slot: ComponentSlot::MenuBackground,
+                    source: SlotSource::CustomFile(custom_bg),
+                },
+                SlotAssignment {
+                    slot: ComponentSlot::HudLayout,
+                    source: SlotSource::CustomFile(custom_hud),
+                },
+            ],
+        };
+
+        let osk_path = root.join("CustomPause.osk");
+        export_osk(None, &skins, &plan, None, &osk_path).unwrap();
+
+        let file = fs::File::open(&osk_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+
+        assert!(archive.by_name("pause-overlay@2x.png").is_err());
+        assert!(archive.by_name("pause-continue.png").is_ok());
+        assert!(archive.by_name("pause-retry.png").is_ok());
+        assert!(archive.by_name("menu-background.png").is_ok());
+        assert!(archive.by_name("Skin.json").is_err());
+
+        let mut hud_bytes = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name("skin.json").unwrap(), &mut hud_bytes)
+            .unwrap();
+        assert_eq!(hud_bytes, b"{\"new\":true}");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn export_osk_errors_when_custom_file_is_missing() {
+        let root = temp_dir("export-osk-missing-custom");
+        let base_dir = root.join("Base");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::write(base_dir.join("cursor.png"), b"c").unwrap();
+
+        let skins = crate::paths::scan_stable_skins(&root);
+        let plan = ManifestMixPlan {
+            base_skin_id: skins[0].id.clone(),
+            new_skin_name: "MissingCustom".to_string(),
+            new_skin_creator: "SkinForge".to_string(),
+            slots: vec![SlotAssignment {
+                slot: ComponentSlot::Cursor,
+                source: SlotSource::CustomFile(root.join("does-not-exist.png")),
+            }],
+        };
+
+        let result = export_osk(None, &skins, &plan, None, &root.join("out.osk"));
+        assert!(result.is_err());
 
         fs::remove_dir_all(&root).ok();
     }

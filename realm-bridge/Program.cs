@@ -5,10 +5,10 @@ using RealmBridge;
 //   - Always exactly ONE JSON object in stdout, regardless of outcome.
 //   - Process return code: 0 = success:true, 1 = success:false (see "error" field).
 //   - Non-JSON output (stack traces, etc.) NEVER goes to stdout, only to stderr.
+//   - Strictly read-only access to client.realm; skin import is performed via .osk launch.
 //
 // Commands:
 //   realm-bridge dump-skins --db <path/to/client.realm>
-//   realm-bridge apply-patch --db <path/to/client.realm> --patch <path/to/patch.json>
 
 var jsonOptions = new JsonSerializerOptions
 {
@@ -19,7 +19,7 @@ var jsonOptions = new JsonSerializerOptions
 try
 {
     if (args.Length == 0)
-        return Fail("missing command. Expected 'dump-skins' or 'apply-patch'.");
+        return Fail("missing command. Expected 'dump-skins'.");
 
     string command = args[0];
     var options = ParseOptions(args.AsSpan(1).ToArray());
@@ -31,25 +31,6 @@ try
             string db = RequireOption(options, "db");
             var skins = RealmOperations.DumpSkins(db);
             return Succeed(skins);
-        }
-
-        case "apply-patch":
-        {
-            string db = RequireOption(options, "db");
-            string patchPath = RequireOption(options, "patch");
-
-            if (!File.Exists(patchPath))
-                return Fail($"patch file not found: {patchPath}");
-
-            var patchJson = File.ReadAllText(patchPath);
-            var patch = JsonSerializer.Deserialize<PatchFile>(patchJson, jsonOptions)
-                        ?? throw new InvalidOperationException("failed to parse patch.json");
-
-            if (patch.Operations.Count == 0)
-                return Fail("patch contains no operations");
-
-            RealmOperations.ApplyPatch(db, patch);
-            return Succeed(new { applied_operations = patch.Operations.Count });
         }
 
         default:
