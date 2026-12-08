@@ -12,7 +12,6 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey?style=flat-square)
 
-<img src="docs/demo.gif" alt="SkinForge in action: mixing osu!lazer and osu!stable skins and exporting a .osk package" width="800">
 
 </div>
 
